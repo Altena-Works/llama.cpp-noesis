@@ -1,0 +1,41 @@
+name: Noesis CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-noesis-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: >
+          cmake -B build
+          -DGGML_CUDA=OFF
+          -DLLAMA_BUILD_TESTS=OFF
+          -DLLAMA_BUILD_EXAMPLES=OFF
+          -DLLAMA_BUILD_SERVER=OFF
+
+      - name: Build llama-noesis-cli
+        run: cmake --build build --target llama-noesis-cli --config Release -j 4
+
+      - name: Verify CLI binary & GGUF converter syntax
+        shell: bash
+        run: |
+          python3 -m py_compile convert_noesis_to_gguf.py
+          if [ -f build/bin/Release/llama-noesis-cli.exe ]; then
+            ./build/bin/Release/llama-noesis-cli.exe || true
+          elif [ -f build/bin/llama-noesis-cli ]; then
+            ./build/bin/llama-noesis-cli || true
+          else
+            echo "llama-noesis-cli binary not found!" && exit 1
+          fi
