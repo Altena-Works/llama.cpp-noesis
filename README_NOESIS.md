@@ -1,11 +1,33 @@
-# llama.cpp-noesis
+<h1 align="center">llama.cpp-noesis</h1>
 
-Native C++ / `ggml` GGUF inference fork of `llama.cpp` with **Noesis** Attention-Free, Zero-KV, O(1) persistent state architecture support.
+<p align="center">
+  <img alt="C++17 ggml" src="https://img.shields.io/badge/C%2B%2B17-ggml-35505B?style=for-the-badge&labelColor=182D36&logo=cplusplus&logoColor=white">
+  <img alt="Noesis v1 Zero-KV" src="https://img.shields.io/badge/Noesis_v1-Zero--KV-35505B?style=for-the-badge&labelColor=182D36">
+  <img alt="Noesis-Halo v2 Strict O(1)" src="https://img.shields.io/badge/Noesis--Halo_v2-Strict_O(1)-35505B?style=for-the-badge&labelColor=182D36">
+  <a href="LICENSE"><img alt="License MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-35505B?style=for-the-badge&labelColor=182D36"></a>
+  <a href="https://github.com/Altena-Works/Noesis-Halo"><img alt="Noesis-Halo Framework" src="https://img.shields.io/badge/Framework-Noesis--Halo-35505B?style=for-the-badge&labelColor=182D36&logo=github&logoColor=white"></a>
+</p>
 
-## Supported Models
-- **Noesis v1** (`4ltena/kasumi-1-137M`, 137.18M params, Attention-Free, 0 B KV-Cache, 711.0 KiB O(1) state)
+<p align="center">
+  <strong>Native C++17 / <code>ggml</code> GGUF Inference Engine for Noesis v1 (Zero-KV) &amp; Noesis-Halo v2 (Strict Total-O(1))</strong>
+</p>
 
-## Quickstart
+<p align="center">
+  <a href="https://github.com/Altena-Works/Noesis-Halo">Noesis-Halo</a> ·
+  <a href="https://github.com/Altena-Works/Noesis">Noesis v1</a> ·
+  <a href="https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo">Muse-Glimmer 30B INT4</a>
+</p>
+
+Native C++17 / `ggml` GGUF inference fork of `llama.cpp` providing:
+
+1. **Noesis v1 (`llama-noesis-cli`)** — Attention-Free, Zero-KV, $O(1)$ persistent state inference engine.
+2. **Noesis-Halo v2 (`include/llama-noesis-halo.h`, `src/llama-noesis-halo.cpp`)** — Zero-dependency C++17 Strict Total-$O(1)$ Pyramid KV-Cache (Tier-R/M/L/D), 8-way set-associative Bounded Identifier Dictionary, Episode Gist Bank with $O(1)$ SafeTensors seek loader, and Adaptive Per-Turn TBCR boundary controller.
+
+## Supported Architectures & Models
+- **Noesis v1**: `4ltena/kasumi-1-137M` (137.18M params, Attention-Free, 0 B KV-Cache, 711.0 KiB O(1) state)
+- **Noesis-Halo v2**: Retrofitted frozen pretrained LLMs via [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) (strict $O(1)$ GPU VRAM & Host RAM, 0 B disk spill, `noesis_halo.safetensors` / embedded SafeTensors gist support)
+
+## Quickstart — Noesis v1 (`llama-noesis-cli`)
 
 ### 1. Build `llama-noesis-cli`
 ```bash
@@ -24,3 +46,35 @@ python convert_noesis_to_gguf.py /path/to/kasumi-1-137M -o kasumi-1-137M-f16.ggu
   -p "The fundamental principle of thermodynamics states that" \
   -n 64 --temp 0.8
 ```
+
+## Quickstart — Noesis-Halo v2 C++17 Core (`test-noesis-halo`)
+
+### Option A: Standalone C++17 Build (Zero External Dependencies)
+```bash
+# Linux / macOS (GCC or Clang)
+g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  -Iinclude src/llama-noesis-halo.cpp tests/test-noesis-halo.cpp \
+  -o test-noesis-halo && ./test-noesis-halo
+```
+
+```powershell
+# Windows (MSVC Developer Command Prompt)
+cl /std:c++17 /EHsc /O2 /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS ^
+  /Iinclude src\llama-noesis-halo.cpp tests\test-noesis-halo.cpp /Fe:test-noesis-halo.exe
+.\test-noesis-halo.exe
+```
+
+### Option B: CMake Target
+```bash
+cmake -B build -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+cmake --build build --target test-noesis-halo --config Release -j
+ctest --test-dir build -C Release -R test-noesis-halo --output-on-failure
+```
+
+## License
+
+**MIT + NO CLAUDE License (`MITNC-1.0`)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.0` (source-available, not OSI Open Source).
+
+- **Altena Works Additions & Derivative Repository ([`LICENSE`](LICENSE))**: Copyright (c) 2026 Altena Works. All Noesis v1 (`llama-noesis-cli`, `convert_noesis_to_gguf.py`) and Noesis-Halo v2 (`include/llama-noesis-halo.h`, `src/llama-noesis-halo.cpp`, `tests/test-noesis-halo.cpp`) additions, modifications, documentation, and this derivative repository as a whole are licensed under `MITNC-1.0`.
+- **Upstream `llama.cpp` Attribution ([`LICENSE-MIT-UPSTREAM`](LICENSE-MIT-UPSTREAM) & [`NOTICE`](NOTICE))**: Unmodified upstream `ggml-org/llama.cpp` source files retain their original MIT License (`Copyright (c) 2023-2026 The ggml authors`) and third-party notices.
+- See [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) for the Python retrofit framework, formal specifications, and documentation.

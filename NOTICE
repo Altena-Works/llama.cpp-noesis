@@ -1,0 +1,21 @@
+llama.cpp-noesis
+Copyright (c) 2026 Altena Works
+
+1. Altena Works Additions & Derivative Repository License (MITNC-1.0)
+   All additions, modifications, Noesis v1 (`llama-noesis-cli`,
+   `convert_noesis_to_gguf.py`), Noesis-Halo v2 (`include/llama-noesis-halo.h`,
+   `src/llama-noesis-halo.cpp`, `tests/test-noesis-halo.cpp`), build wiring,
+   documentation (`README_NOESIS.md`), and this derivative repository as a
+   whole authored by Altena Works are licensed under the MIT + NO CLAUDE
+   License (MITNC-1.0), SPDX-License-Identifier: LicenseRef-MITNC-1.0.
+   See LICENSE for full terms.
+
+2. Upstream llama.cpp Attribution (MIT License)
+   This repository is a fork of ggml-org/llama.cpp:
+     Copyright (c) 2023-2026 The ggml authors
+     Source:  https://github.com/ggml-org/llama.cpp
+     License: MIT License (see LICENSE-MIT-UPSTREAM)
+
+   All unmodified upstream llama.cpp / ggml files and third-party notices
+   (under licenses/ and third-party subdirectories) retain their original
+   licenses and copyright notices.
