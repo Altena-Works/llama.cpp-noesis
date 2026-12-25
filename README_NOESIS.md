@@ -20,12 +20,12 @@
 
 Native C++17 / `ggml` GGUF inference fork of `llama.cpp` providing:
 
-1. **Noesis v1 (`llama-noesis-cli`)** — Attention-Free, Zero-KV, $O(1)$ persistent state inference engine.
-2. **Noesis-Halo v2 (`include/llama-noesis-halo.h`, `src/llama-noesis-halo.cpp`)** — Zero-dependency C++17 Strict Total-$O(1)$ Pyramid KV-Cache (Tier-R/M/L/D), 8-way set-associative Bounded Identifier Dictionary, Episode Gist Bank with $O(1)$ SafeTensors seek loader, and Adaptive Per-Turn TBCR boundary controller.
+1. **Noesis v1 (`llama-noesis-cli`)** — Attention-Free, Zero-KV, O(1) persistent state inference engine.
+2. **Noesis-Halo v2 (`include/llama-noesis-halo.h`, `src/llama-noesis-halo.cpp`)** — Zero-dependency C++17 Strict Total-O(1) Pyramid KV-Cache (Tier-R/M/L/D), 8-way set-associative Bounded Identifier Dictionary, Episode Gist Bank with O(1) SafeTensors seek loader, and Adaptive Per-Turn TBCR boundary controller.
 
 ## Supported Architectures & Models
 - **Noesis v1**: `4ltena/kasumi-1-137M` (137.18M params, Attention-Free, 0 B KV-Cache, 711.0 KiB O(1) state)
-- **Noesis-Halo v2**: Retrofitted frozen pretrained LLMs via [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) (strict $O(1)$ GPU VRAM & Host RAM, 0 B disk spill, `noesis_halo.safetensors` / embedded SafeTensors gist support)
+- **Noesis-Halo v2**: Retrofitted frozen pretrained LLMs via [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) (strict O(1) GPU VRAM & Host RAM, 0 B disk spill, `noesis_halo.safetensors` / embedded SafeTensors gist support)
 
 ## Quickstart — Noesis v1 (`llama-noesis-cli`)
 
