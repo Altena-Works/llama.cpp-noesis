@@ -10,12 +10,14 @@
 		size?: keyof typeof CONTEXT_GAUGE_DIAL_SIZES;
 		/** The model is loading: a short arc runs round the track, the dial's own size and stroke. */
 		loading?: boolean;
+		/** Unbounded context (e.g. Noesis-Halo): keep the static ring without a growing progress arc. */
+		unbounded?: boolean;
 	}
 
 	/** How much of the track the loading arc covers. */
 	const LOADING_ARC_FRACTION = 0.25;
 
-	let { level, loading = false, percent, size = 'sm' }: Props = $props();
+	let { level, loading = false, percent, size = 'sm', unbounded = false }: Props = $props();
 
 	const dial = $derived(CONTEXT_GAUGE_DIAL_SIZES[size]);
 	const center = $derived(dial.grid / 2);
@@ -39,20 +41,20 @@
 		stroke-width={dial.strokeWidth}
 	/>
 
-	<circle
-		class={loading ? undefined : `transition-colors duration-300 ${strokeLevelClass}`}
-		cx={center}
-		cy={center}
-		r={dial.radius}
-		stroke="currentColor"
-		stroke-dasharray={circumference}
-		stroke-dashoffset={loading
-			? circumference * (1 - LOADING_ARC_FRACTION)
-			: percent !== null
-				? circumference * (1 - percent / 100)
-				: circumference}
-		stroke-linecap="round"
-		stroke-width={dial.strokeWidth}
-		transform="rotate(-90 {center} {center})"
-	/>
+	{#if loading || (!unbounded && percent !== null)}
+		<circle
+			class={loading ? undefined : `transition-colors duration-300 ${strokeLevelClass}`}
+			cx={center}
+			cy={center}
+			r={dial.radius}
+			stroke="currentColor"
+			stroke-dasharray={circumference}
+			stroke-dashoffset={loading
+				? circumference * (1 - LOADING_ARC_FRACTION)
+				: circumference * (1 - (percent ?? 0) / 100)}
+			stroke-linecap="round"
+			stroke-width={dial.strokeWidth}
+			transform="rotate(-90 {center} {center})"
+		/>
+	{/if}
 </svg>

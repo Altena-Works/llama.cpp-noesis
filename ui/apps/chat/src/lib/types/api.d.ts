@@ -1,4 +1,9 @@
-import type { ChatMessagePromptProgress, ChatRole } from './chat';
+import type {
+	ChatMessagePromptProgress,
+	ChatRole,
+	NoesisHaloConfig,
+	NoesisHaloMemoryStats
+} from './chat';
 import type { ModelSidecar } from '#lib/constants/index.ts';
 import type {
 	ContentPartType,
@@ -305,6 +310,10 @@ export interface ApiLlamaCppServerProps {
 	webui_settings?: Record<string, string | number | boolean>;
 	ui_settings?: Record<string, string | number | boolean>;
 	cors_proxy_enabled?: boolean;
+	/** True when Noesis-Halo O(1) unbounded streaming context is active on the server. */
+	noesis_halo?: boolean;
+	/** Configured O(1) memory tier capacities when Noesis-Halo is active. */
+	noesis_halo_config?: NoesisHaloConfig;
 }
 
 export interface ApiChatCompletionRequest {
@@ -392,6 +401,7 @@ export interface ApiChatCompletionStreamChunk {
 		predicted_n?: number;
 		predicted_ms?: number;
 		cache_n?: number;
+		noesis_halo?: NoesisHaloMemoryStats;
 	};
 	prompt_progress?: ChatMessagePromptProgress;
 }
@@ -430,6 +440,7 @@ export interface ApiProcessingState {
 	promptTokens?: number;
 	promptMs?: number;
 	cacheTokens?: number;
+	noesisHalo?: NoesisHaloMemoryStats;
 }
 
 /**

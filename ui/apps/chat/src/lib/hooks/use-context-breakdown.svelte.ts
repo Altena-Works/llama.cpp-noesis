@@ -135,7 +135,8 @@ export function useContextBreakdown(): UseContextBreakdownReturn {
 	});
 
 	const breakdown = $derived.by(() => {
-		const total = contextStatsStore.contextTotal;
+		const unbounded = contextStatsStore.isContextUnbounded;
+		const total = unbounded ? null : contextStatsStore.contextTotal;
 		const percentOf = (tokens: number) =>
 			total !== null && total > 0 ? (tokens / total) * 100 : null;
 		const fixed = fixedParts.map((part): ContextPart => {
@@ -168,7 +169,16 @@ export function useContextBreakdown(): UseContextBreakdownReturn {
 		];
 		const parts = [...used];
 
-		if (total !== null && total > 0) {
+		if (unbounded) {
+			parts.push({
+				colorClass: CONTEXT_PART_COLOR_CLASSES[CONTEXT_PART.FREE],
+				estimated: false,
+				key: CONTEXT_PART.FREE,
+				label: CONTEXT_PART_LABELS[CONTEXT_PART.FREE],
+				percent: null,
+				tokens: Number.POSITIVE_INFINITY
+			});
+		} else if (total !== null && total > 0) {
 			const freeTokens = Math.max(0, total - usedTokens);
 
 			parts.push({

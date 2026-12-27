@@ -10,11 +10,13 @@
 	interface Props {
 		/** Every part, the free space included: the rows. */
 		parts: ContextPart[];
-		/** The parts that take room: the bar. */
+		/** Unbounded context (e.g. Noesis-Halo): omit the fill bar and percentage column. */
+		unbounded?: boolean;
+		/** The parts that fill the bar: all but the free space. */
 		used: ContextPart[];
 	}
 
-	let { parts, used }: Props = $props();
+	let { parts, unbounded = false, used }: Props = $props();
 
 	const PERCENT_DIGITS = 1;
 
@@ -22,17 +24,19 @@
 		part.percent === null ? '' : `${part.percent.toFixed(PERCENT_DIGITS)}%`;
 </script>
 
-<div class="flex h-1.5 w-full gap-px overflow-hidden rounded-full bg-muted">
-	{#each used as part (part.key)}
-		{#if part.tokens > 0 && part.percent !== null}
-			<div
-				style:width="{Math.max(part.percent, CONTEXT_PART_MIN_BAR_PERCENT)}%"
-				class={['h-full shrink-0 transition-[width] duration-300', part.colorClass]}
-				title={part.label}
-			></div>
-		{/if}
-	{/each}
-</div>
+{#if !unbounded}
+	<div class="flex h-1.5 w-full gap-px overflow-hidden rounded-full bg-muted">
+		{#each used as part (part.key)}
+			{#if part.tokens > 0 && part.percent !== null}
+				<div
+					style:width="{Math.max(part.percent, CONTEXT_PART_MIN_BAR_PERCENT)}%"
+					class={['h-full shrink-0 transition-[width] duration-300', part.colorClass]}
+					title={part.label}
+				></div>
+			{/if}
+		{/each}
+	</div>
+{/if}
 
 <ul class="flex flex-col gap-2 pt-1 text-caption max-md:gap-3 max-md:text-body-sm">
 	{#each parts as part (part.key)}
@@ -52,10 +56,14 @@
 
 			<!-- a part not counted by the tokenizer yet shows its rough size -->
 			<span class="font-mono text-muted-foreground">
-				{part.estimated ? '~' : ''}{formatParameters(part.tokens)}
+				{Number.isFinite(part.tokens)
+					? `${part.estimated ? '~' : ''}${formatParameters(part.tokens)}`
+					: 'inf'}
 			</span>
 
-			<span class="w-12 text-right font-mono font-medium">{percentText(part)}</span>
+			{#if !unbounded}
+				<span class="w-12 text-right font-mono font-medium">{percentText(part)}</span>
+			{/if}
 		</li>
 	{/each}
 </ul>

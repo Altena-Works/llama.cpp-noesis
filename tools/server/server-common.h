@@ -3,6 +3,7 @@
 #include "common.h"
 #include "log.h"
 #include "llama.h"
+#include "llama-noesis-halo.h"
 #include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -446,6 +447,10 @@ struct server_slot_stats {
     uint64_t n_draft_tokens      = 0;
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
+
+    // Noesis-Halo O(1) memory telemetry (populated only for Noesis-Halo models)
+    bool has_noesis_halo = false;
+    llama_noesis_halo_metrics noesis_halo = {};
 
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set

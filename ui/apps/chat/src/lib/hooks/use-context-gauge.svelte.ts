@@ -17,13 +17,20 @@ import {
 	conversationsStore,
 	modelsStore
 } from '#lib/stores/index.ts';
-import type { DatabaseMessage } from '#lib/types/index.ts';
+import type {
+	DatabaseMessage,
+	NoesisHaloConfig,
+	NoesisHaloMemoryStats
+} from '#lib/types/index.ts';
 import { page } from '$app/state';
 
 export interface UseContextGaugeReturn {
 	readonly activeModelId: string | null;
 	readonly isActiveModelLoaded: boolean;
 	readonly isActiveModelLoading: boolean;
+	readonly isContextUnbounded: boolean;
+	readonly noesisHaloConfig: NoesisHaloConfig | null;
+	readonly noesisHaloStats: NoesisHaloMemoryStats | null;
 	readonly contextTotal: number | null;
 	readonly contextUsed: number;
 	readonly contextAvailable: number | null;
@@ -168,6 +175,15 @@ export function useContextGauge(): UseContextGaugeReturn {
 		},
 		get isActiveModelLoading() {
 			return contextStatsStore.isActiveModelLoading;
+		},
+		get isContextUnbounded() {
+			return contextStatsStore.isContextUnbounded;
+		},
+		get noesisHaloConfig() {
+			return contextStatsStore.noesisHaloConfig;
+		},
+		get noesisHaloStats() {
+			return contextStatsStore.noesisHaloStats;
 		},
 		get kvTotal() {
 			return contextStatsStore.kvTotal;

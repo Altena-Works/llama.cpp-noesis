@@ -17,13 +17,15 @@ import type {
 	ApiProcessingState,
 	ChatMessagePromptProgress,
 	ChatMessageTimings,
-	DatabaseMessage
+	DatabaseMessage,
+	NoesisHaloMemoryStats
 } from '#lib/types/index.ts';
 import { lastContextBearingMessage } from '#lib/utils/compaction.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
 interface ProcessingTimingData {
 	cache_n: number;
+	noesis_halo?: NoesisHaloMemoryStats;
 	predicted_n: number;
 	predicted_per_second: number;
 	prompt_ms?: number;
@@ -61,6 +63,7 @@ export class ChatProcessingStore {
 		this.updateFromTimings(
 			{
 				cache_n: timings?.cache_n || 0,
+				noesis_halo: timings?.noesis_halo,
 				predicted_n: timings?.predicted_n || 0,
 				predicted_per_second: tokensPerSecond,
 				prompt_ms: timings?.prompt_ms,
@@ -92,6 +95,7 @@ export class ChatProcessingStore {
 			conversationId,
 			this.parseTimingData({
 				cache_n: message.timings.cache_n || 0,
+				noesis_halo: message.timings.noesis_halo,
 				predicted_n: message.timings.predicted_n || 0,
 				predicted_per_second:
 					message.timings.predicted_n && message.timings.predicted_ms
@@ -169,6 +173,7 @@ export class ChatProcessingStore {
 			contextTotal,
 			contextUsed,
 			hasNextToken: predictedTokens > 0,
+			noesisHalo: timingData.noesis_halo,
 			outputTokensMax,
 			outputTokensUsed,
 			progressPercent,

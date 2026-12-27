@@ -153,4 +153,180 @@ describe('context gauge summary', () => {
 			.poll(() => valueClasses(screen.container).every((c) => c.includes('text-fg-danger')))
 			.toBe(true);
 	});
+
+	it('shows inf and keeps the dial ring static without a growing arc under Noesis-Halo', async () => {
+		restore = seedStores({
+			activeConversation: conversation,
+			activeMessages: conversationMessages(31500),
+			modelProps: {
+				[MODEL_NAME]: modelServerProps({
+					default_generation_settings: { n_ctx: N_CTX },
+					noesis_halo: true
+				} as Partial<ApiLlamaCppServerProps>)
+			},
+			serverProps: modelServerProps({ noesis_halo: true } as Partial<ApiLlamaCppServerProps>),
+			serverRole: ServerRole.MODEL
+		});
+
+		const panel = render(ContextGaugePanel);
+
+		await expect.poll(() => (panel.container.textContent ?? '').includes('/ inf')).toBe(true);
+		expect(panel.container.textContent).toContain('inf');
+		expect(valueClasses(panel.container)).toEqual(['text-foreground', 'text-foreground']);
+
+		const dial = render(ChatFormContextGauge);
+
+		await expect.poll(() => dial.container.querySelectorAll('svg circle').length).toBe(1);
+	});
+
+	it('keeps finite context and the animated progress arc for non-Noesis-Halo models', async () => {
+		restore = seedStores({
+			activeConversation: conversation,
+			activeMessages: conversationMessages(6000),
+			modelProps: {
+				[MODEL_NAME]: modelServerProps({
+					default_generation_settings: { n_ctx: N_CTX },
+					noesis_halo: false
+				} as Partial<ApiLlamaCppServerProps>)
+			},
+			serverProps: modelServerProps({ noesis_halo: false } as Partial<ApiLlamaCppServerProps>),
+			serverRole: ServerRole.MODEL
+		});
+
+		const panel = render(ContextGaugePanel);
+
+		await expect.poll(() => (panel.container.textContent ?? '').includes('/ 32.77K')).toBe(true);
+		expect(panel.container.textContent).not.toContain('/ inf');
+
+		const dial = render(ChatFormContextGauge);
+
+		await expect.poll(() => dial.container.querySelectorAll('svg circle').length).toBe(2);
+		expect(panel.container.querySelector('[data-testid="noesis-halo-memory"]')).toBeNull();
+	});
+
+	it('grays out and disables compaction and shows per-tier memory usage only under Noesis-Halo', async () => {
+		const haloStats = {
+			committed_evicted_tokens: 18432,
+			d_cap: 256,
+			d_cnt: 14,
+			d_p0_cnt: 5,
+			d_p1_cnt: 9,
+			dict_keys_cap: 16384,
+			dict_keys_cnt: 412,
+			ep_cap: 256,
+			ep_cnt: 9,
+			gist_d_vec: 128,
+			gist_encoder_attached: true,
+			gpu_kv_est_bytes: 134217728,
+			host_bytes: 268435456,
+			l_cap: 1024,
+			l_cnt: 32,
+			last_abstained: false,
+			last_regime: 'peaked' as const,
+			last_route_ms: 1.4,
+			last_used_continuity: true,
+			m_cap: 512,
+			m_cnt: 96,
+			page_size: 16,
+			pos_epoch_offset: 0,
+			r_cap: 256,
+			r_cnt: 180,
+			recall_cap: 512,
+			recall_cnt: 128,
+			sealed_pages_total: 1152,
+			sink_cap: 4,
+			sink_cnt: 4,
+			turn_idx: 7,
+			window_cap: 1024,
+			window_cnt: 1020,
+			xl_cap: 512,
+			xl_cnt: 3
+		};
+
+		const msgs = conversationMessages(31500);
+		const lastMsg = msgs[msgs.length - 1];
+
+		if (lastMsg.timings) {
+			lastMsg.timings = { ...lastMsg.timings, noesis_halo: haloStats };
+		}
+
+		restore = seedStores({
+			activeConversation: conversation,
+			activeMessages: msgs,
+			modelProps: {
+				[MODEL_NAME]: modelServerProps({
+					default_generation_settings: { n_ctx: N_CTX },
+					noesis_halo: true,
+					noesis_halo_config: {
+						d_cap: 256,
+						dict_keys_cap: 16384,
+						ep_cap: 256,
+						l_cap: 1024,
+						m_cap: 512,
+						page_size: 16,
+						r_cap: 256,
+						recall_cap: 512,
+						sink_cap: 4,
+						window_cap: 1024,
+						xl_cap: 512
+					}
+				} as Partial<ApiLlamaCppServerProps>)
+			},
+			serverProps: modelServerProps({ noesis_halo: true } as Partial<ApiLlamaCppServerProps>),
+			serverRole: ServerRole.MODEL
+		});
+
+		const panel = render(ContextGaugePanel);
+
+		await expect
+			.poll(() => panel.container.querySelector('[data-testid="noesis-halo-memory"]') !== null)
+			.toBe(true);
+
+		const memText = panel.container.querySelector('[data-testid="noesis-halo-memory"]')?.textContent ?? '';
+
+		expect(memText).toContain('GPU desk');
+		expect(memText).toContain('Recent window');
+		expect(memText).toContain('Recall slots');
+		expect(memText).toContain('Attention sink');
+		expect(memText).toContain('Host pyramid (O(1))');
+		expect(memText).toContain('Tier-R');
+		expect(memText).toContain('Tier-M');
+		expect(memText).toContain('Tier-L');
+		expect(memText).toContain('Tier-XL');
+		expect(memText).toContain('Tier-D');
+		expect(memText).toContain('P0: 5 · P1: 9');
+		expect(memText).toContain('Episodes');
+		expect(memText).toContain('Gist 128d');
+		expect(memText).toContain('Identifier dict');
+		expect(memText).toContain('Evicted archived');
+		expect(memText).toContain('Peaked · 1.4 ms');
+
+		const compactBtn = panel.getByRole('button', { name: 'Compact conversation' });
+
+		await expect.element(compactBtn).toBeDisabled();
+		expect((compactBtn.element() as HTMLButtonElement).className).toContain('bg-muted');
+	});
+
+	it('keeps compaction enabled and hides Noesis-Halo memory panel for non-Noesis-Halo models', async () => {
+		restore = seedStores({
+			activeConversation: conversation,
+			activeMessages: conversationMessages(6000),
+			config: { compactionPreservedSteps: 1 },
+			modelProps: {
+				[MODEL_NAME]: modelServerProps({
+					default_generation_settings: { n_ctx: N_CTX },
+					noesis_halo: false
+				} as Partial<ApiLlamaCppServerProps>)
+			},
+			serverProps: modelServerProps({ noesis_halo: false } as Partial<ApiLlamaCppServerProps>),
+			serverRole: ServerRole.MODEL
+		});
+
+		const panel = render(ContextGaugePanel);
+
+		const compactBtn = panel.getByRole('button', { name: 'Compact conversation' });
+
+		await expect.element(compactBtn).toBeEnabled();
+		expect(panel.container.querySelector('[data-testid="noesis-halo-memory"]')).toBeNull();
+	});
 });

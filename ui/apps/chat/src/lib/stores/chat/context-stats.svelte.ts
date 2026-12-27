@@ -18,7 +18,9 @@ import type {
 	ApiProcessingState,
 	ChatMessageAgenticTimings,
 	ChatMessageTimings,
-	DatabaseMessage
+	DatabaseMessage,
+	NoesisHaloConfig,
+	NoesisHaloMemoryStats
 } from '#lib/types/index.ts';
 import { percentOfContext } from '#lib/utils/index.ts';
 
@@ -205,11 +207,49 @@ class ContextStatsStore {
 
 	contextUsed = $derived(this.currentRead + this.currentOutput);
 
+	isContextUnbounded = $derived.by(() => {
+		void modelsStore.props.cacheVersion;
+
+		if (this.activeModelId) {
+			return modelsStore.props.isModelContextUnbounded(this.activeModelId);
+		}
+
+		return !serverStore.isRouterMode && serverStore.props?.noesis_halo === true;
+	});
+
+	noesisHaloConfig = $derived.by((): NoesisHaloConfig | null => {
+		void modelsStore.props.cacheVersion;
+
+		if (!this.isContextUnbounded) return null;
+
+		if (this.activeModelId) {
+			return modelsStore.props.getModelNoesisHaloConfig(this.activeModelId);
+		}
+
+		return !serverStore.isRouterMode ? (serverStore.props?.noesis_halo_config ?? null) : null;
+	});
+
+	noesisHaloStats = $derived.by((): NoesisHaloMemoryStats | null => {
+		if (!this.isContextUnbounded) return null;
+
+		return (
+			chatStore.processing.activeState?.noesisHalo ??
+			this.assistantTimings.lastTimings?.noesis_halo ??
+			null
+		);
+	});
+
 	contextAvailable = $derived(
-		this.contextTotal !== null ? this.contextTotal - this.contextUsed : null
+		this.isContextUnbounded
+			? null
+			: this.contextTotal !== null
+				? this.contextTotal - this.contextUsed
+				: null
 	);
 
-	contextPercent = $derived(percentOfContext(this.contextUsed, this.contextTotal));
+	contextPercent = $derived(
+		this.isContextUnbounded ? null : percentOfContext(this.contextUsed, this.contextTotal)
+	);
 
 	cumulativeCacheTotal = $derived(this.cumulative.cacheTotal);
 

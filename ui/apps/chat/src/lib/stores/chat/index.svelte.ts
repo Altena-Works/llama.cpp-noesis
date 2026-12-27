@@ -313,6 +313,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * summary was stored.
 	 */
 	async compactConversation(): Promise<boolean> {
+		if (modelsStore.isActiveContextUnbounded) return false;
+
 		const activeConv = conversationsStore.activeConversation;
 
 		if (!activeConv) return false;
@@ -1521,6 +1523,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * response of max_tokens. Null while auto-compact is off or the window is unknown.
 	 */
 	private autoCompactThreshold(model?: string | null): number | null {
+		if (model ? modelsStore.isContextUnboundedOf(model) : modelsStore.isActiveContextUnbounded) {
+			return null;
+		}
+
 		const config = settingsStore.config;
 
 		if (config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] !== true) return null;

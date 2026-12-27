@@ -288,7 +288,8 @@
 	};
 
 	const pickers = useChatFormPickers({
-		canCompact: () => chatStore.canCompact(conversationsStore.activeMessages),
+		canCompact: () =>
+			!contextStatsStore.isContextUnbounded && chatStore.canCompact(conversationsStore.activeMessages),
 		canEditSystemMessage: () => !!onSystemPromptClick && !systemMode,
 		// a phone picks in a drawer with its own search field, and a touch screen opens no
 		// typed pickers (see opensOnInput)

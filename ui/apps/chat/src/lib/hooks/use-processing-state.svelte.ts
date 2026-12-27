@@ -1,5 +1,5 @@
 import { MS_PER_SECOND, STATS_UNITS } from '#lib/constants/index.ts';
-import { chatStore } from '#lib/stores/index.ts';
+import { chatStore, contextStatsStore } from '#lib/stores/index.ts';
 import type {
 	ApiProcessingState,
 	LiveGenerationStats,
@@ -150,7 +150,9 @@ export function useProcessingState(): UseProcessingStateReturn {
 		}
 
 		// Always show context info when we have valid data
-		if (
+		if (contextStatsStore.isContextUnbounded && stateToUse.contextUsed >= 0) {
+			details.push(`Context: ${stateToUse.contextUsed}/inf`);
+		} else if (
 			typeof stateToUse.contextTotal === 'number' &&
 			stateToUse.contextUsed >= 0 &&
 			stateToUse.contextTotal > 0
@@ -201,7 +203,9 @@ export function useProcessingState(): UseProcessingStateReturn {
 		const details: string[] = [];
 
 		// Always show context info when we have valid data
-		if (
+		if (contextStatsStore.isContextUnbounded && stateToUse.contextUsed >= 0) {
+			details.push(`Context: ${stateToUse.contextUsed}/inf`);
+		} else if (
 			typeof stateToUse.contextTotal === 'number' &&
 			stateToUse.contextUsed >= 0 &&
 			stateToUse.contextTotal > 0

@@ -91,12 +91,54 @@ export interface ChatMessagePromptProgress {
 	total: number;
 }
 
+export interface NoesisHaloConfig {
+	sink_cap: number;
+	window_cap: number;
+	recall_cap: number;
+	page_size: number;
+	r_cap: number;
+	m_cap: number;
+	l_cap: number;
+	xl_cap: number;
+	d_cap: number;
+	ep_cap: number;
+	dict_keys_cap: number;
+}
+
+export interface NoesisHaloMemoryStats extends NoesisHaloConfig {
+	host_bytes: number;
+	gpu_kv_est_bytes: number;
+	committed_evicted_tokens: number;
+	sealed_pages_total: number;
+	sink_cnt: number;
+	window_cnt: number;
+	recall_cnt: number;
+	r_cnt: number;
+	m_cnt: number;
+	l_cnt: number;
+	xl_cnt: number;
+	d_cnt: number;
+	d_p0_cnt: number;
+	d_p1_cnt: number;
+	ep_cnt: number;
+	dict_keys_cnt: number;
+	turn_idx: number;
+	last_route_ms: number;
+	last_regime: 'csr' | 'peaked' | 'flat_hybrid' | 'abstained' | string;
+	last_abstained: boolean;
+	last_used_continuity: boolean;
+	gist_encoder_attached: boolean;
+	gist_d_vec: number;
+	pos_epoch_offset: number;
+}
+
 export interface ChatMessageTimings {
 	cache_n?: number;
 	predicted_ms?: number;
 	predicted_n?: number;
 	prompt_ms?: number;
 	prompt_n?: number;
+	noesis_halo?: NoesisHaloMemoryStats;
 	agentic?: ChatMessageAgenticTimings;
 	/**
 	 * Compaction nodes only: the summarization request that wrote the summary,

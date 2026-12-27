@@ -654,6 +654,7 @@ extern "C" {
     // currently, only these keys are support:
     // - tokenizer.tts_dicts
     // - tokenizer.tts_dict.*
+    // - general.tags
 
     // Get the number of elements, or -1 if there is no such array
     LLAMA_API int32_t llama_model_meta_arr_n(const struct llama_model * model, const char * key);

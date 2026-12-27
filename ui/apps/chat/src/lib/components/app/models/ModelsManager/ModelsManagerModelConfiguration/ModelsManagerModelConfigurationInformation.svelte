@@ -45,13 +45,15 @@
 			label: 'Context Size',
 			// the server reports the context it runs with once the model is loaded; until
 			// then the listing, or the Hub, says what the model can take
-			value: serverProps
-				? `${formatNumber(serverProps.default_generation_settings?.n_ctx ?? 0)} tokens`
-				: option.contextLength
-					? `${formatNumber(option.contextLength)} tokens`
-					: gguf?.context_length
-						? `${formatNumber(gguf.context_length)} tokens`
-						: null
+			value: serverProps?.noesis_halo
+				? 'inf'
+				: serverProps
+					? `${formatNumber(serverProps.default_generation_settings?.n_ctx ?? 0)} tokens`
+					: option.contextLength
+						? `${formatNumber(option.contextLength)} tokens`
+						: gguf?.context_length
+							? `${formatNumber(gguf.context_length)} tokens`
+							: null
 		},
 		{ label: 'Model Size', value: meta?.size ? formatFileSize(meta.size) : null },
 		{

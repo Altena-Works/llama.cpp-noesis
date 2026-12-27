@@ -3,6 +3,7 @@
 	import ContextGaugeBreakdown from './ContextGaugeBreakdown.svelte';
 	import ContextGaugeDetails from './ContextGaugeDetails.svelte';
 	import ContextGaugeLoadModel from './ContextGaugeLoadModel.svelte';
+	import ContextGaugeNoesisHalo from './ContextGaugeNoesisHalo.svelte';
 	import { gaugePopupClose } from './gauge-popup.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { FoldVertical, Loader2 } from '@lucide/svelte';
@@ -38,7 +39,10 @@
 
 	// a phone's drawer: a button a thumb finds
 	const isTouchSized = $derived(inDrawer || deviceStore.isMobile);
-	const showCompactButton = $derived(chatStore.canCompact(conversationsStore.activeMessages));
+	const showCompactButton = $derived(
+		chatStore.canCompact(conversationsStore.activeMessages) ||
+			(gauge.isContextUnbounded && conversationsStore.activeMessages.length > 0)
+	);
 
 	const activeConvId = $derived(conversationsStore.activeConversation?.id ?? null);
 
@@ -47,12 +51,16 @@
 	const isCompacting = $derived(activeConvId !== null && chatStore.isCompacting(activeConvId));
 
 	const isCompactDisabled = $derived.by(() => {
+		if (gauge.isContextUnbounded) return true;
+
 		if (!activeConvId) return true;
 
 		return chatStore.isChatLoading(activeConvId) || agenticStore.isRunning(activeConvId);
 	});
 
 	function handleCompact() {
+		if (gauge.isContextUnbounded) return;
+
 		gaugePopupClose();
 		chatStore.compactConversation();
 	}
@@ -61,27 +69,42 @@
 {#snippet usage()}
 	<span class="font-mono text-muted-foreground">
 		{formatParameters(gauge.contextUsed)}
-		/ {gauge.contextTotal !== null ? formatParameters(gauge.contextTotal) : '-'}
+		/ {gauge.isContextUnbounded
+			? 'inf'
+			: gauge.contextTotal !== null
+				? formatParameters(gauge.contextTotal)
+				: '-'}
 	</span>
 {/snippet}
 
 {#snippet compactAction()}
 	{#if showCompactButton}
-		<Button
-			class="w-full gap-1.5"
-			disabled={isCompactDisabled}
-			onclick={handleCompact}
-			size={isTouchSized ? 'lg' : 'sm'}
-			variant="secondary"
+		<div
+			class={['w-full', gauge.isContextUnbounded && 'cursor-not-allowed']}
+			title={gauge.isContextUnbounded
+				? 'Compaction is disabled when Noesis-Halo O(1) memory is active'
+				: undefined}
 		>
-			{#if isCompacting}
-				<Loader2 class="size-icon-md animate-spin" />
-				Compacting...
-			{:else}
-				<FoldVertical class="size-icon-md" />
-				Compact conversation
-			{/if}
-		</Button>
+			<Button
+				class={[
+					'w-full gap-1.5',
+					gauge.isContextUnbounded &&
+						'border-border bg-muted text-muted-foreground opacity-50 shadow-none'
+				]}
+				disabled={isCompactDisabled}
+				onclick={handleCompact}
+				size={isTouchSized ? 'lg' : 'sm'}
+				variant="secondary"
+			>
+				{#if isCompacting}
+					<Loader2 class="size-icon-md animate-spin" />
+					Compacting...
+				{:else}
+					<FoldVertical class="size-icon-md" />
+					Compact conversation
+				{/if}
+			</Button>
+		</div>
 	{/if}
 {/snippet}
 
@@ -92,6 +115,22 @@
 			modelId={gauge.activeModelId}
 			onLoad={gauge.loadModel}
 		/>
+	{:else if gauge.isContextUnbounded}
+		<div class="flex justify-between text-caption text-muted-foreground max-md:text-body-sm">
+			<span>
+				<span class="text-foreground">{formatParameters(gauge.contextUsed)}</span>
+				used
+			</span>
+
+			<span>
+				<span class="text-foreground">inf</span>
+				remaining
+			</span>
+		</div>
+
+		<ContextGaugeBreakdown parts={breakdown.parts} unbounded used={breakdown.used} />
+
+		<ContextGaugeNoesisHalo config={gauge.noesisHaloConfig} stats={gauge.noesisHaloStats} />
 	{:else if showProgressBar}
 		<div class="flex justify-between text-caption text-muted-foreground max-md:text-body-sm">
 			<span>

@@ -27,7 +27,9 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
+#include <cstring>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -36,6 +38,13 @@
 #include <random>
 #include <utility>
 #include <fstream>
+
+static bool server_is_noesis_halo_model(
+        const llama_model * model,
+        const std::string & model_path,
+        const std::string & model_name,
+        const std::set<std::string> & model_aliases,
+        const std::string & gist_path);
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1171,8 +1180,20 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    bool is_noesis_halo_model = false;
 
     int64_t t_last_load_progress_ms = 0;
+
+    void populate_noesis_halo_stats(const server_slot & slot, server_slot_stats & out_stats) const {
+        if (!is_noesis_halo_model || !slot.noesis_halo || !ctx_tgt) {
+            return;
+        }
+        llama_noesis_halo_metrics hm{};
+        if (llama_noesis_halo_context_get_metrics(ctx_tgt, slot.id, &hm)) {
+            out_stats.has_noesis_halo = true;
+            out_stats.noesis_halo     = hm;
+        }
+    }
 
     void destroy() {
         spec.reset();
@@ -1185,6 +1206,7 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+        is_noesis_halo_model = false;
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -1566,6 +1588,15 @@ private:
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
         }
+
+        is_noesis_halo_model =
+            llama_noesis_halo_context_is_enabled(ctx_tgt) &&
+            server_is_noesis_halo_model(
+                model_tgt,
+                params_base.model.path,
+                model_name,
+                model_aliases,
+                params_base.noesis_halo_gist_path);
 
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
@@ -2398,6 +2429,7 @@ private:
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
             res->stats = slot.stats;
+            populate_noesis_halo_stats(slot, res->stats);
         }
 
         queue_results.send(std::move(res));
@@ -2437,6 +2469,7 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
+        populate_noesis_halo_stats(slot, res->stats);
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
@@ -5224,6 +5257,80 @@ server_response_reader server_context::get_response_reader() {
     return impl->get_response_reader();
 }
 
+static bool str_has_noesis_halo_marker(const std::string & s) {
+    std::string lower;
+    lower.reserve(s.size());
+    for (unsigned char c : s) {
+        lower.push_back((char) std::tolower(c));
+    }
+    return lower.find("noesis-halo") != std::string::npos ||
+           lower.find("noesis_halo") != std::string::npos ||
+           lower.find("noesis halo") != std::string::npos;
+}
+
+static bool server_is_noesis_halo_model(
+        const llama_model * model,
+        const std::string & model_path,
+        const std::string & model_name,
+        const std::set<std::string> & model_aliases,
+        const std::string & gist_path) {
+    if (!gist_path.empty()) {
+        return true;
+    }
+
+    if (model != nullptr) {
+        // 1. Embedded GGUF noesis_halo.* metadata keys (Noesis-Halo v2+)
+        const int32_t n_meta = llama_model_meta_count(model);
+        char key_buf[256];
+        for (int32_t i = 0; i < n_meta; ++i) {
+            if (llama_model_meta_key_by_index(model, i, key_buf, sizeof(key_buf)) > 0 &&
+                std::strncmp(key_buf, "noesis_halo.", 12) == 0) {
+                return true;
+            }
+        }
+
+        // 2. GGUF general.tags array (e.g. "noesis-halo", "noesis-halo-v2")
+        const int32_t n_tags = llama_model_meta_arr_n(model, "general.tags");
+        for (int32_t i = 0; i < n_tags; ++i) {
+            const char * tag = llama_model_meta_arr_str(model, "general.tags", i);
+            if (tag && str_has_noesis_halo_marker(tag)) {
+                return true;
+            }
+        }
+
+        // 3. GGUF general.name / general.finetune scalar metadata
+        char val_buf[512];
+        for (const char * key : { "general.name", "general.finetune" }) {
+            if (llama_model_meta_val_str(model, key, val_buf, sizeof(val_buf)) > 0 &&
+                str_has_noesis_halo_marker(val_buf)) {
+                return true;
+            }
+        }
+    }
+
+    // 4. Model filename (basename only, never parent directories), model_name, or explicit aliases
+    if (!model_path.empty()) {
+        const std::string fname = std::filesystem::path(model_path).filename().string();
+        if (str_has_noesis_halo_marker(fname)) {
+            return true;
+        }
+    }
+    if (!model_name.empty()) {
+        const std::string name_base = std::filesystem::path(model_name).filename().string();
+        if (str_has_noesis_halo_marker(name_base)) {
+            return true;
+        }
+    }
+    for (const auto & alias : model_aliases) {
+        const std::string alias_base = std::filesystem::path(alias).filename().string();
+        if (str_has_noesis_halo_marker(alias_base)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 server_context_meta server_context::get_meta() const {
     auto bos_id = llama_vocab_bos(impl->vocab);
     auto eos_id = llama_vocab_eos(impl->vocab);
@@ -5237,6 +5344,34 @@ server_context_meta server_context::get_meta() const {
         for (int32_t i = 0; i < mtmd_gen_audio_get_info(impl->mctx).n_voices; i++) {
             tts_voices.push_back(mtmd_gen_audio_voice_name(impl->mctx, i));
         }
+    }
+
+    const bool noesis_halo_active =
+        llama_noesis_halo_context_is_enabled(impl->ctx_tgt) &&
+        server_is_noesis_halo_model(
+            impl->model_tgt,
+            impl->params_base.model.path,
+            impl->model_name,
+            impl->model_aliases,
+            impl->params_base.noesis_halo_gist_path);
+
+    json noesis_halo_cfg_json = nullptr;
+    if (noesis_halo_active) {
+        llama_noesis_halo_config hcfg = llama_noesis_halo_default_config();
+        llama_noesis_halo_context_get_config(impl->ctx_tgt, &hcfg);
+        noesis_halo_cfg_json = json {
+            {"sink_cap",      llama_noesis_halo_effective_sink_size(&hcfg)},
+            {"window_cap",    hcfg.window_size},
+            {"recall_cap",    hcfg.recall_slots},
+            {"page_size",     hcfg.page_size},
+            {"r_cap",         hcfg.n_recent_blocks},
+            {"m_cap",         hcfg.n_mid_blocks},
+            {"l_cap",         hcfg.n_long_blocks},
+            {"xl_cap",        hcfg.n_xl_blocks},
+            {"d_cap",         hcfg.n_dict_blocks},
+            {"ep_cap",        hcfg.n_episodes},
+            {"dict_keys_cap", hcfg.dict_max_keys},
+        };
     }
 
     return server_context_meta {
@@ -5256,6 +5391,8 @@ server_context_meta server_context::get_meta() const {
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
+        /* noesis_halo             */ noesis_halo_active,
+        /* noesis_halo_config      */ std::move(noesis_halo_cfg_json),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
         /* chat_params             */ impl->chat_params,
@@ -5727,7 +5864,12 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "build_info",                  meta.build_info },
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
+        { "noesis_halo",                 meta.noesis_halo },
     };
+
+    if (meta.noesis_halo && meta.noesis_halo_config.is_object()) {
+        props["noesis_halo_config"] = meta.noesis_halo_config;
+    }
 
     if (!params.server_connect_code.empty()) {
         props["connect_code"] = params.server_connect_code;

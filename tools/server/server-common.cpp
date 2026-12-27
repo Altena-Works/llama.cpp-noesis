@@ -165,6 +165,53 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (has_noesis_halo) {
+        const char * regime_str = "csr";
+        switch (noesis_halo.last_regime) {
+            case LLAMA_NOESIS_REGIME_PEAKED:      regime_str = "peaked"; break;
+            case LLAMA_NOESIS_REGIME_FLAT_HYBRID: regime_str = "flat_hybrid"; break;
+            case LLAMA_NOESIS_REGIME_ABSTAINED:   regime_str = "abstained"; break;
+            default:                              regime_str = "csr"; break;
+        }
+        base["noesis_halo"] = json {
+            {"host_bytes",               noesis_halo.host_bytes},
+            {"gpu_kv_est_bytes",         noesis_halo.gpu_kv_est_bytes},
+            {"committed_evicted_tokens", noesis_halo.committed_evicted_tokens},
+            {"sealed_pages_total",       noesis_halo.sealed_pages_total},
+            {"page_size",                noesis_halo.page_size},
+            {"sink_cnt",                 noesis_halo.sink_cnt},
+            {"sink_cap",                 noesis_halo.sink_cap},
+            {"window_cnt",               noesis_halo.window_cnt},
+            {"window_cap",               noesis_halo.window_cap},
+            {"recall_cnt",               noesis_halo.recall_cnt},
+            {"recall_cap",               noesis_halo.recall_cap},
+            {"r_cnt",                    noesis_halo.r_cnt},
+            {"r_cap",                    noesis_halo.r_cap},
+            {"m_cnt",                    noesis_halo.m_cnt},
+            {"m_cap",                    noesis_halo.m_cap},
+            {"l_cnt",                    noesis_halo.l_cnt},
+            {"l_cap",                    noesis_halo.l_cap},
+            {"xl_cnt",                   noesis_halo.xl_cnt},
+            {"xl_cap",                   noesis_halo.xl_cap},
+            {"d_cnt",                    noesis_halo.d_cnt},
+            {"d_cap",                    noesis_halo.d_cap},
+            {"d_p0_cnt",                 noesis_halo.d_p0_cnt},
+            {"d_p1_cnt",                 noesis_halo.d_p1_cnt},
+            {"ep_cnt",                   noesis_halo.ep_cnt},
+            {"ep_cap",                   noesis_halo.ep_cap},
+            {"dict_keys_cnt",            noesis_halo.dict_keys_cnt},
+            {"dict_keys_cap",            noesis_halo.dict_keys_cap},
+            {"turn_idx",                 noesis_halo.turn_idx},
+            {"last_route_ms",            noesis_halo.last_route_ms},
+            {"last_regime",              regime_str},
+            {"last_abstained",           noesis_halo.last_abstained},
+            {"last_used_continuity",     noesis_halo.last_used_continuity},
+            {"gist_encoder_attached",    noesis_halo.gist_encoder_attached},
+            {"gist_d_vec",               noesis_halo.gist_d_vec},
+            {"pos_epoch_offset",         noesis_halo.pos_epoch_offset},
+        };
+    }
+
     return base;
 }
 

@@ -67,6 +67,8 @@ export type {
 	ChatFormActionsContext,
 	ChatMessagePromptProgress,
 	ChatMessageTimings,
+	NoesisHaloConfig,
+	NoesisHaloMemoryStats,
 	ChatMessageAgenticTimings,
 	ChatMessageCompactionTimings,
 	ChatMessageAgenticTurnStats,

@@ -5719,6 +5719,14 @@ bool llama_context::halo_is_enabled() const {
     return halo != nullptr;
 }
 
+bool llama_context::halo_get_config(void * out_cfg) const {
+    if (!halo || !out_cfg) {
+        return false;
+    }
+    *static_cast<llama_noesis_halo_config *>(out_cfg) = halo->cfg;
+    return true;
+}
+
 bool llama_context::halo_get_metrics(llama_seq_id seq_id, void * out_metrics) const {
     if (!halo || !out_metrics) {
         return false;
@@ -5727,7 +5735,30 @@ bool llama_context::halo_get_metrics(llama_seq_id seq_id, void * out_metrics) co
     if (it == halo->seqs.end() || !it->second->hctx) {
         return false;
     }
-    *static_cast<llama_noesis_halo_metrics *>(out_metrics) = llama_noesis_halo_get_metrics(it->second->hctx);
+    const auto & st = *it->second;
+    llama_noesis_halo_metrics m = llama_noesis_halo_get_metrics(st.hctx);
+    const int32_t eff_sink = llama_noesis_halo_effective_sink_size(&halo->cfg);
+    m.sink_cap         = eff_sink;
+    m.window_cap       = halo->cfg.window_size;
+    m.recall_cap       = halo->cfg.recall_slots;
+    m.recall_cnt       = st.recall_loaded ? st.last_recall_slots : 0;
+    m.pos_epoch_offset = st.pos_epoch_offset;
+    if (halo->kv_base) {
+        std::vector<std::pair<llama_pos, uint32_t>> active;
+        halo->kv_base->halo_collect_active_cells(seq_id, active);
+        int32_t s_cnt = 0;
+        int32_t w_cnt = 0;
+        for (const auto & pc : active) {
+            if ((int32_t) pc.first < eff_sink) {
+                s_cnt++;
+            } else {
+                w_cnt++;
+            }
+        }
+        m.sink_cnt   = s_cnt;
+        m.window_cnt = w_cnt;
+    }
+    *static_cast<llama_noesis_halo_metrics *>(out_metrics) = m;
     return true;
 }
 
@@ -5757,6 +5788,12 @@ extern "C" {
 
 bool llama_noesis_halo_context_is_enabled(const struct llama_context * ctx) {
     return ctx ? ctx->halo_is_enabled() : false;
+}
+
+bool llama_noesis_halo_context_get_config(
+        const struct llama_context * ctx,
+        llama_noesis_halo_config * out_cfg) {
+    return ctx ? ctx->halo_get_config(out_cfg) : false;
 }
 
 bool llama_noesis_halo_context_get_metrics(

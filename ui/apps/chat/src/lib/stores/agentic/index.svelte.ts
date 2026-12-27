@@ -90,6 +90,10 @@ function asContextOverflow(error: unknown): unknown {
  * conversation's: the server stops one token short of it.
  */
 function fillsContext(timings: ChatMessageTimings | undefined, model?: string): boolean {
+	if (model ? modelsStore.isContextUnboundedOf(model) : modelsStore.isActiveContextUnbounded) {
+		return false;
+	}
+
 	const contextTotal = model ? modelsStore.contextSizeOf(model) : modelsStore.activeContextSize;
 
 	return !!timings && contextTotal !== null && timingsTokens(timings) + 1 >= contextTotal;

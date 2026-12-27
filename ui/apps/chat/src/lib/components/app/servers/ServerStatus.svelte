@@ -52,7 +52,9 @@
 			{model || 'Unknown Model'}
 		</Badge>
 
-		{#if serverData?.default_generation_settings?.n_ctx}
+		{#if serverData?.noesis_halo}
+			<Badge class="text-caption" variant="secondary">ctx: inf</Badge>
+		{:else if serverData?.default_generation_settings?.n_ctx}
 			<Badge class="text-caption" variant="secondary">
 				ctx: {serverData.default_generation_settings.n_ctx.toLocaleString()}
 			</Badge>

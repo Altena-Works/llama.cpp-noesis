@@ -150,6 +150,23 @@ typedef struct llama_noesis_halo_metrics {
     int64_t  p0_pages_total;
     int64_t  p1_pages_total;
     int64_t  p3_pages_total;
+    int32_t  page_size;
+    int32_t  sink_cnt;
+    int32_t  sink_cap;
+    int32_t  window_cnt;
+    int32_t  window_cap;
+    int32_t  recall_cnt;
+    int32_t  recall_cap;
+    int32_t  r_cap;
+    int32_t  m_cap;
+    int32_t  l_cap;
+    int32_t  xl_cap;
+    int32_t  d_cap;
+    int32_t  ep_cnt;
+    int32_t  ep_cap;
+    int32_t  dict_keys_cnt;
+    int32_t  dict_keys_cap;
+    int64_t  pos_epoch_offset;
 } llama_noesis_halo_metrics;
 
 typedef struct llama_noesis_halo_route_result {
@@ -316,6 +333,11 @@ struct llama_context;
 
 // Returns true if Noesis-Halo v2 Strict Total-O(1) runtime is active on `ctx`.
 LLAMA_API bool llama_noesis_halo_context_is_enabled(const struct llama_context * ctx);
+
+// Reads active Noesis-Halo v2 config from `ctx`.
+LLAMA_API bool llama_noesis_halo_context_get_config(
+        const struct llama_context * ctx,
+        llama_noesis_halo_config * out_cfg);
 
 // Reads per-sequence Noesis-Halo v2 metrics from an active llama_context (seq_id = 0 for default stream).
 LLAMA_API bool llama_noesis_halo_context_get_metrics(

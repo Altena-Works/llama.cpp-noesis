@@ -168,6 +168,7 @@ struct llama_context {
 
     // Noesis-Halo v2 runtime accessors
     bool halo_is_enabled() const;
+    bool halo_get_config(void * out_cfg) const;
     bool halo_get_metrics(llama_seq_id seq_id, void * out_metrics) const;
     int32_t halo_revoke(llama_seq_id seq_id, const char * entity_utf8);
 

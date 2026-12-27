@@ -20,7 +20,7 @@ import { FileTypeCategory, ModelModality, ReasoningEffort } from '#lib/enums/ind
 import { PropsService } from '#lib/services/props.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
-import type { ReasoningEffortLevel } from '#lib/types/index.ts';
+import type { NoesisHaloConfig, ReasoningEffortLevel } from '#lib/types/index.ts';
 // deep imports, not the '#lib/utils/index.ts' barrel: it re-exports modules that reach back
 // into the stores, and going through it here would read a half-built module
 import { TTLCache } from '#lib/utils/cache-ttl.ts';
@@ -270,6 +270,20 @@ export class ModelPropsManager {
 			...REASONING_EFFORT_BASE_LEVELS,
 			...efforts.map((value) => ({ label: REASONING_EFFORT_LABELS[value], value }))
 		];
+	}
+
+	getModelNoesisHaloConfig(modelId: string): NoesisHaloConfig | null {
+		const props =
+			this.getModelProps(modelId) ?? (!serverStore.isRouterMode ? serverStore.props : null);
+
+		return props?.noesis_halo === true ? (props.noesis_halo_config ?? null) : null;
+	}
+
+	isModelContextUnbounded(modelId: string): boolean {
+		const props =
+			this.getModelProps(modelId) ?? (!serverStore.isRouterMode ? serverStore.props : null);
+
+		return props?.noesis_halo === true;
 	}
 
 	isModelPropsFetching(modelId: string): boolean {

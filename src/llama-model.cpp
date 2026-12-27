@@ -1600,7 +1600,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         gguf_type type = gguf_get_kv_type(ctx, i);
         if (type == GGUF_TYPE_ARRAY) {
             // only the string arrays listed here are kept, see llama_model_meta_arr_str()
-            static const char * const kept_prefixes[] = { "tokenizer.tts_dict" };
+            static const char * const kept_prefixes[] = { "tokenizer.tts_dict", "general.tags" };
             const std::string arr_name = gguf_get_key(ctx, i);
             const bool is_kept = std::any_of(std::begin(kept_prefixes), std::end(kept_prefixes), [&](const char * prefix) {
                 return arr_name.rfind(prefix, 0) == 0;

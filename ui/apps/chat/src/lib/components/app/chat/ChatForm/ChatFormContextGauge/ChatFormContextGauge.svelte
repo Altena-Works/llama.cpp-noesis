@@ -65,6 +65,7 @@
 		loading={gauge.isActiveModelLoading}
 		percent={gauge.contextPercent}
 		{size}
+		unbounded={gauge.isContextUnbounded}
 	/>
 {/snippet}
 
@@ -114,7 +115,7 @@
 		<Popover.Content
 			align="end"
 			aria-label="Context"
-			class="w-80 rounded-xl p-3 text-body-sm"
+			class="max-h-[min(80vh,42rem)] w-80 overflow-y-auto rounded-xl p-3 text-body-sm"
 			customAnchor={cardAnchor}
 			role="dialog"
 			side="bottom"

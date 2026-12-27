@@ -3752,6 +3752,25 @@ llama_noesis_halo_metrics llama_noesis_halo_get_metrics(const llama_noesis_halo_
     m.last_used_continuity = ctx->last_used_continuity;
     m.gist_encoder_attached = ctx->has_gist_encoder;
     m.gist_d_vec = ctx->has_gist_encoder ? ctx->gist_d_vec : 0;
+    m.page_size = ctx->P;
+    m.sink_cap = llama_noesis_halo_effective_sink_size(&ctx->cfg);
+    m.window_cap = ctx->cfg.window_size;
+    m.recall_cap = ctx->cfg.recall_slots;
+    m.r_cap = ctx->n_r;
+    m.m_cap = ctx->n_m;
+    m.l_cap = ctx->n_l;
+    m.xl_cap = ctx->n_xl;
+    m.d_cap = ctx->n_d;
+    m.ep_cnt = ctx->ep_cnt;
+    m.ep_cap = ctx->n_ep;
+    int32_t dict_used = 0;
+    for (uint64_t kh : ctx->dict.key_hash) {
+        if (kh != 0ULL) {
+            dict_used++;
+        }
+    }
+    m.dict_keys_cnt = dict_used;
+    m.dict_keys_cap = static_cast<int32_t>(ctx->dict.key_hash.size());
     return m;
 }
 

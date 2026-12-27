@@ -991,6 +991,7 @@ export class ChatService {
 			if (typeof data?.timings?.prompt_n === 'number') {
 				return {
 					cache_n: data.timings.cache_n ?? 0,
+					noesis_halo: data.timings.noesis_halo,
 					predicted_n: 0,
 					prompt_n: data.timings.prompt_n
 				};

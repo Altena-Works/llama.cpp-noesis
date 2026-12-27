@@ -128,6 +128,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return this.contextSizeOf(this.activeModelId);
 	}
 
+	/** Whether the active model runs with Noesis-Halo unbounded streaming context. */
+	get isActiveContextUnbounded(): boolean {
+		return this.isContextUnboundedOf(this.activeModelId);
+	}
+
 	/**
 	 * Model the active conversation view resolves to. Router mode: the user's
 	 * selection first, then the conversation's own model. Otherwise the single
@@ -219,6 +224,13 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 	/** The context window of `model`, null while unknown. */
 	contextSizeOf(model: string | null | undefined): number | null {
 		return model ? this.props.getModelContextSize(model) : null;
+	}
+
+	/** Whether `model` runs with Noesis-Halo unbounded streaming context. */
+	isContextUnboundedOf(model: string | null | undefined): boolean {
+		if (model) return this.props.isModelContextUnbounded(model);
+
+		return !serverStore.isRouterMode && serverStore.props?.noesis_halo === true;
 	}
 
 	/**
