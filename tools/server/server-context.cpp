@@ -1678,6 +1678,14 @@ private:
             params_base.cache_idle_slots = false;
         }
 
+        // Noesis-Halo keeps archived history in its Host O(1) pyramid outside the GPU KV snapshot;
+        // restoring a GPU-only prompt cache would wipe the Host pyramid while keeping n_past > 0.
+        if (llama_noesis_halo_context_is_enabled(ctx_tgt) && params_base.cache_ram_mib != 0) {
+            SRV_INF("%s", "noesis-halo: disabling GPU-only prompt cache (--cache-ram) to preserve Host pyramid across turns\n");
+            params_base.cache_ram_mib    = 0;
+            params_base.cache_idle_slots = false;
+        }
+
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");

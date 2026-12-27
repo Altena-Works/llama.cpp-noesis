@@ -37,9 +37,12 @@ struct llama_noesis_halo_runtime {
         int64_t max_evicted_pos  = -1;
         int64_t pos_epoch_offset = 0; // Cumulative physical GPU KV rebase offset (logical = physical + offset)
         bool    recall_loaded    = false;
-        bool    routed_for_turn  = false;
-        bool    needs_reroute    = false;
-        int32_t last_recall_slots = 0;
+        bool    routed_for_turn      = false;
+        bool    needs_reroute        = false;
+        bool    query_hidden_fresh   = false;
+        bool    turn_prompt_finished = false;
+        bool    turn_committed       = false;
+        int32_t last_recall_slots    = 0;
 
         // Bounded O(1) metadata for currently live (non-evicted) GPU window tokens: phys_pos -> (tok_id, hidden_f32)
         std::unordered_map<llama_pos, std::pair<llama_token, std::vector<float>>> live_meta;
@@ -145,10 +148,13 @@ struct llama_noesis_halo_runtime {
             }
             st.max_evicted_pos  = -1;
             st.pos_epoch_offset = 0;
-            st.recall_loaded    = false;
-            st.routed_for_turn = false;
-            st.needs_reroute   = false;
-            st.last_recall_slots = 0;
+            st.recall_loaded        = false;
+            st.routed_for_turn      = false;
+            st.needs_reroute        = false;
+            st.query_hidden_fresh   = false;
+            st.turn_prompt_finished = false;
+            st.turn_committed       = false;
+            st.last_recall_slots    = 0;
             st.live_meta.clear();
             st.last_prompt_tokens.clear();
             st.last_query_hidden.clear();
@@ -163,10 +169,13 @@ struct llama_noesis_halo_runtime {
                 }
                 st.max_evicted_pos  = -1;
                 st.pos_epoch_offset = 0;
-                st.recall_loaded    = false;
-                st.routed_for_turn  = false;
-                st.needs_reroute    = false;
-                st.last_recall_slots = 0;
+                st.recall_loaded        = false;
+                st.routed_for_turn      = false;
+                st.needs_reroute        = false;
+                st.query_hidden_fresh   = false;
+                st.turn_prompt_finished = false;
+                st.turn_committed       = false;
+                st.last_recall_slots    = 0;
                 st.live_meta.clear();
                 st.last_prompt_tokens.clear();
                 st.last_query_hidden.clear();
@@ -187,10 +196,13 @@ struct llama_noesis_halo_runtime {
                 }
                 st.max_evicted_pos  = -1;
                 st.pos_epoch_offset = 0;
-                st.recall_loaded    = false;
-                st.routed_for_turn = false;
-                st.needs_reroute   = false;
-                st.last_recall_slots = 0;
+                st.recall_loaded        = false;
+                st.routed_for_turn      = false;
+                st.needs_reroute        = false;
+                st.query_hidden_fresh   = false;
+                st.turn_prompt_finished = false;
+                st.turn_committed       = false;
+                st.last_recall_slots    = 0;
             } else {
                 // Only recent window trimmed: keep archive intact, clear recall slots & mark reroute
                 if (kv_base && st.recall_loaded) {
@@ -328,18 +340,38 @@ struct llama_noesis_halo_runtime {
                 }
             }
 
-            // Track bounded recent prompt tokens (tail ~96 tok = actual question/turn tail, not preceding doc filler)
+            // Track bounded current-turn prompt tokens (tail <=160 tok = actual question/turn tail).
+            // When a new turn's prompt starts after the previous turn finished, clear stale prompt
+            // tokens and hidden state so routing never mixes previous-turn prompt/hidden into Turn N.
             if (info.n_in > 1 && !info.tokens.empty()) {
+                if (st.turn_prompt_finished) {
+                    st.last_prompt_tokens.clear();
+                    st.last_query_hidden.clear();
+                    st.turn_committed       = false;
+                    st.turn_prompt_finished = false;
+                }
                 for (llama_token tid : info.tokens) {
                     st.last_prompt_tokens.push_back(tid);
                 }
-                if (st.last_prompt_tokens.size() > 96) {
+                if (st.last_prompt_tokens.size() > 160) {
                     st.last_prompt_tokens.erase(
                         st.last_prompt_tokens.begin(),
-                        st.last_prompt_tokens.begin() + (ptrdiff_t)(st.last_prompt_tokens.size() - 96));
+                        st.last_prompt_tokens.begin() + (ptrdiff_t)(st.last_prompt_tokens.size() - 160));
                 }
-                st.needs_reroute   = true;
-                st.routed_for_turn = false;
+                if (info.has_output) {
+                    st.turn_prompt_finished = true;
+                }
+                st.query_hidden_fresh = false;
+                st.needs_reroute      = true;
+                st.routed_for_turn    = false;
+            } else if (info.n_in == 1 && !st.turn_prompt_finished && !info.tokens.empty()) {
+                st.last_prompt_tokens.push_back(info.tokens.back());
+                if (st.last_prompt_tokens.size() > 160) {
+                    st.last_prompt_tokens.erase(st.last_prompt_tokens.begin());
+                }
+                if (info.has_output) {
+                    st.turn_prompt_finished = true;
+                }
             }
 
             // 1. Check whether live non-recall cells + incoming tokens exceed window_size + sink_size
@@ -510,9 +542,10 @@ struct llama_noesis_halo_runtime {
                     q_tids.push_back((int32_t) tid);
                 }
                 const std::string q_text = detokenize_tokens(vocab, q_tids.data(), q_tids.size());
-                const float * q_hid = ((int32_t) st.last_query_hidden.size() == hidden_size)
+                const float * q_hid = (st.query_hidden_fresh && (int32_t) st.last_query_hidden.size() == hidden_size)
                     ? st.last_query_hidden.data()
                     : nullptr;
+                const bool do_commit = (info.n_in == 1 && st.query_hidden_fresh && !st.turn_committed);
 
                 llama_noesis_halo_route_result rres{};
                 llama_noesis_halo_route_turn(
@@ -523,8 +556,11 @@ struct llama_noesis_halo_runtime {
                         q_text.empty() ? nullptr : q_text.c_str(),
                         q_hid,
                         nullptr,
-                        /*commit_turn_state=*/ info.n_in > 1 || info.has_output,
+                        /*commit_turn_state=*/ do_commit,
                         &rres);
+                if (do_commit) {
+                    st.turn_committed = true;
+                }
 
                 int32_t dbg_gathered = 0;
                 int32_t dbg_written  = 0;
@@ -686,6 +722,10 @@ struct llama_noesis_halo_runtime {
                 for (int32_t d = 0; d < hidden_size; ++d) {
                     st.last_query_hidden[d] = kvp.second.first[d] * inv;
                 }
+                // Arm full 4-channel re-routing at generation start with the freshly computed turn hidden state
+                st.query_hidden_fresh = true;
+                st.needs_reroute      = true;
+                st.routed_for_turn    = false;
             }
         }
     }

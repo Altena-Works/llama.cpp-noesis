@@ -2572,7 +2572,9 @@ const slot_info_vec_t *   sinfos_in) {
         }
     }
 
-    if (halo_on_clear) {
+    if (seq_id >= 0 && halo_on_seq_rm) {
+        halo_on_seq_rm(seq_id, 0, std::numeric_limits<llama_pos>::max());
+    } else if (halo_on_clear) {
         halo_on_clear();
     }
 }

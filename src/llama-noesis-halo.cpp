@@ -376,7 +376,7 @@ static std::vector<std::string> extract_content_stems(
                 ++i;
             }
         }
-        if (utf_chars.size() > 2) {
+        if (utf_chars.size() >= 2) {
             for (size_t ci = 0; ci + 1 < utf_chars.size(); ++ci) {
                 std::string bg = utf_chars[ci] + utf_chars[ci + 1];
                 if (excl.count(bg) == 0 && seen.insert(bg).second) out.push_back(bg);
@@ -466,40 +466,74 @@ static bool has_definition_marker(const std::string & text) {
     return false;
 }
 
-static bool has_casual_chatter_marker(const std::string & text) {
+static bool has_code_syntax(const std::string & text) {
     if (text.empty()) return false;
-    std::string tl = to_lower_ascii(text);
-    static const char * kEnCas[] = {
-        "haha", "lol", "lmao", "thank you", "thanks", "got it", "sounds good",
-        "good morning", "good evening", "goodbye", "see you", "chitchat",
-        "how are you", "sure thing", "no problem", "weather", "lunch", "coffee",
-        "alright", "okay ", "ok!", "ok.", "hey ", "hello ", "bye!", "bye.",
-        "yep", "yeah", "yup", "cool!", "nice!"
+    static const char * kCodeToks[] = {
+        "```", "->", "::", "=>", "==", "!=", "<=", ">=", "&&", "||", "();",
+        "def ", "fn ", "func ", "struct ", "class ", "enum ", "impl ", "const ",
+        "return ", "import ", "#include", "async ", "await "
     };
-    for (const char * m : kEnCas) {
-        if (tl.find(m) != std::string::npos) return true;
+    for (const char * m : kCodeToks) {
+        if (text.find(m) != std::string::npos) return true;
     }
-    static const char * kJaCas[] = {
-        "\xE4\xBA\x86\xE8\xA7\xA3",                         // 了解
-        "\xE3\x81\x82\xE3\x82\x8A\xE3\x81\x8C\xE3\x81\xA8\xE3\x81\x86", // ありがとう
+    int32_t brace_semi = 0;
+    for (unsigned char c : text) {
+        if (c == '{' || c == '}' || c == ';' || c == '[' || c == ']') {
+            if (++brace_semi >= 2) return true;
+        }
+    }
+    return false;
+}
+
+static bool has_casual_chatter_marker(const std::string & text) {
+    if (text.empty() || has_code_syntax(text)) return false;
+    std::string tl = to_lower_ascii(text);
+    int32_t strong_hits = 0;
+    int32_t ack_hits    = 0;
+    static const char * kEnStrong[] = {
+        "haha", "lol", "lmao", "good morning", "good evening", "goodbye",
+        "see you", "chitchat", "how are you", "weather", "lunch", "coffee"
+    };
+    for (const char * m : kEnStrong) {
+        if (tl.find(m) != std::string::npos) strong_hits++;
+    }
+    static const char * kJaStrong[] = {
         "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF", // こんにちは
         "\xE3\x81\x8A\xE3\x81\xAF\xE3\x82\x88\xE3\x81\x86", // おはよう
         "\xE3\x81\x8A\xE7\x96\xB2\xE3\x82\x8C",             // お疲れ
-        "\xE3\x81\xAA\xE3\x82\x8B\xE3\x81\xBB\xE3\x81\xA9", // なるほど
         "\xE9\x9B\x91\xE8\xAB\x87",                         // 雑談
-        "\xE3\x81\x9D\xE3\x81\x86\xE3\x81\xA7\xE3\x81\x99\xE3\x81\xAD", // そうですね
-        "\xE3\x82\x8F\xE3\x81\x8B\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F", // わかりました
-        "\xE3\x82\x88\xE3\x82\x8D\xE3\x81\x97\xE3\x81\x8F", // よろしく
         "\xE5\xA4\xA9\xE6\xB0\x97",                         // 天気
         "\xE3\x81\x8A\xE6\x98\xBC",                         // お昼
         "\xE7\x9C\xA0\xE3\x81\x84",                         // 眠い
         "\xE3\x81\xB8\xE3\x81\x88",                         // へえ
         "\xE3\x81\xB5\xE3\x83\xBC\xE3\x82\x93"              // ふーん
     };
-    for (const char * m : kJaCas) {
-        if (text.find(m) != std::string::npos) return true;
+    for (const char * m : kJaStrong) {
+        if (text.find(m) != std::string::npos) strong_hits++;
     }
-    return false;
+    if (strong_hits > 0) return true;
+
+    static const char * kEnAck[] = {
+        "thank you", "thanks", "got it", "sounds good", "sure thing", "no problem",
+        "alright", "okay ", "ok!", "ok.", "hey ", "hello ", "bye!", "bye.",
+        "yep", "yeah", "yup", "cool!", "nice!"
+    };
+    for (const char * m : kEnAck) {
+        if (tl.find(m) != std::string::npos) ack_hits++;
+    }
+    static const char * kJaAck[] = {
+        "\xE4\xBA\x86\xE8\xA7\xA3",                         // 了解
+        "\xE3\x81\x82\xE3\x82\x8A\xE3\x81\x8C\xE3\x81\xA8\xE3\x81\x86", // ありがとう
+        "\xE3\x81\xAA\xE3\x82\x8B\xE3\x81\xBB\xE3\x81\xA9", // なるほど
+        "\xE3\x81\x9D\xE3\x81\x86\xE3\x81\xA7\xE3\x81\x99\xE3\x81\xAD", // そうですね
+        "\xE3\x82\x8F\xE3\x81\x8B\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F", // わかりました
+        "\xE3\x82\x88\xE3\x82\x8D\xE3\x81\x97\xE3\x81\x8F"  // よろしく
+    };
+    for (const char * m : kJaAck) {
+        if (text.find(m) != std::string::npos) ack_hits++;
+    }
+    // Only treat polite acknowledgements as pure casual chatter when short or stacked with other casual cues
+    return (ack_hits >= 2) || (ack_hits >= 1 && text.size() <= 48);
 }
 
 static bool is_history_query(const std::string & text) {
@@ -510,10 +544,60 @@ static bool is_history_query(const std::string & text) {
     for (const char * h : kHist) {
         if (tl.find(h) != std::string::npos) return true;
     }
+    static const char * kJaHist[] = {
+        "\xE4\xBB\xA5\xE5\x89\x8D",         // 以前
+        "\xE6\x9C\x80\xE5\x88\x9D",         // 最初
+        "\xE5\x85\x83\xE3\x81\xAE",         // 元の
+        "\xE5\xA4\x89\xE6\x9B\xB4\xE5\x89\x8D" // 変更前
+    };
+    for (const char * h : kJaHist) {
+        if (text.find(h) != std::string::npos) return true;
+    }
+    return false;
+}
+
+static bool has_explicit_turn_ref(const std::string & text) {
+    if (text.empty()) return false;
+    auto words = split_words_simple(text);
+    static const std::unordered_set<std::string> kEnRef = {
+        "previous", "earlier", "above", "mentioned", "continue", "refactor", "modify", "extend"
+    };
+    for (const auto & w : words) {
+        if (kEnRef.count(to_lower_ascii(w)) > 0) return true;
+    }
+    static const char * kJaRef[] = {
+        "\xE3\x81\x95\xE3\x81\xA3\xE3\x81\x8D",             // さっき
+        "\xE5\x85\x88\xE3\x81\xBB\xE3\x81\xA9",             // 先ほど
+        "\xE3\x81\x95\xE3\x81\x8D\xE3\x81\xBB\xE3\x81\xA9", // さきほど
+        "\xE7\x9B\xB4\xE5\x89\x8D",                         // 直前
+        "\xE3\x82\xBF\xE3\x83\xBC\xE3\x83\xB3\xE5\x89\x8D", // ターン前
+        "\xE5\x89\x8D\xE3\x82\xBF\xE3\x83\xBC\xE3\x83\xB3", // 前ターン
+        "\xE5\x89\x8D\xE3\x81\xAE",                         // 前の
+        "\xE5\x89\x8D\xE5\x9B\x9E",                         // 前回
+        "\xE3\x81\x9D\xE3\x82\x8C",                         // それ
+        "\xE3\x81\x93\xE3\x82\x8C",                         // これ
+        "\xE3\x81\x9D\xE3\x81\xAE",                         // その
+        "\xE3\x81\x93\xE3\x81\xAE",                         // この
+        "\xE7\xB6\x9A\xE3\x81\x8D",                         // 続き
+        "\xE7\xB6\x9A\xE3\x81\x91\xE3\x81\xA6",             // 続けて
+        "\xE4\xB8\x8A\xE8\xA8\x98",                         // 上記
+        "\xE5\x89\x8D\xE8\xBF\xB0",                         // 前述
+        "\xE8\xA9\xB3\xE3\x81\x97\xE3\x81\x8F",             // 詳しく
+        "\xE8\xA9\xB3\xE7\xB4\xB0",                         // 詳細
+        "\xE4\xBF\xAE\xE6\xAD\xA3\xE3\x81\x97",             // 修正し
+        "\xE8\xBF\xBD\xE5\x8A\xA0\xE3\x81\x97",             // 追加し
+        "\xE5\xA4\x89\xE6\x9B\xB4\xE3\x81\x97",             // 変更し
+        "\xE6\x9B\xB8\xE3\x81\x8D\xE6\x8F\x9B\xE3\x81\x88", // 書き換え
+        "\xE3\x83\xAA\xE3\x83\x95\xE3\x82\xA1\xE3\x82\xAF\xE3\x82\xBF" // リファクタ
+    };
+    for (const char * m : kJaRef) {
+        if (text.find(m) != std::string::npos) return true;
+    }
     return false;
 }
 
 static bool has_anaphora_followup(const std::string & text) {
+    if (has_explicit_turn_ref(text)) return true;
     auto words = split_words_simple(text);
     static const std::unordered_set<std::string> kAna = {
         "it", "its", "that", "those", "they", "them", "their", "he", "him", "his",
@@ -1963,6 +2047,7 @@ struct llama_noesis_halo_ctx {
         const bool is_dir = has_user_directive_marker(page_txt);
         const bool is_def = has_definition_marker(page_txt);
         const bool is_cas = has_casual_chatter_marker(page_txt);
+        const bool is_code_pg = has_code_syntax(page_txt);
         uint8_t page_prio = LLAMA_NOESIS_PRIO_P2_NORMAL;
         if (stage_r_prio_hint <= LLAMA_NOESIS_PRIO_P3_CASUAL) {
             page_prio = stage_r_prio_hint;
@@ -1971,7 +2056,8 @@ struct llama_noesis_halo_ctx {
                 page_prio = LLAMA_NOESIS_PRIO_P0_USER;
             } else if (is_def || max_id_spec >= 1.25f || has_recurring_term || (is_rev && max_id_spec >= 0.70f)) {
                 page_prio = LLAMA_NOESIS_PRIO_P1_TERM;
-            } else if (!page_txt.empty() && (is_cas || (ids_nodate.empty() && c_stems.size() <= 1))) {
+            } else if (!page_txt.empty() && !is_code_pg && ids_nodate.empty() &&
+                       (is_cas || (c_stems.size() <= 1 && page_txt.size() <= 48))) {
                 page_prio = LLAMA_NOESIS_PRIO_P3_CASUAL;
             } else {
                 page_prio = LLAMA_NOESIS_PRIO_P2_NORMAL;
@@ -2760,6 +2846,7 @@ void llama_noesis_halo_route_turn(
     auto q_titled = extract_titled_pairs(q_txt);
     bool has_code_id = false;
     for (const auto & e : q_ids) if (e.spec >= 1.25f) has_code_id = true;
+    const bool has_explicit_followup = !q_txt.empty() && has_explicit_turn_ref(q_txt);
     bool is_followup = (!has_code_id) && !q_txt.empty() && has_anaphora_followup(q_txt);
     bool hist_q = is_history_query(q_txt);
     float eff_beta_sup = hist_q ? 0.0f : ctx->cfg.beta_superseded;
@@ -3276,7 +3363,8 @@ void llama_noesis_halo_route_turn(
     for (int32_t b : elig) if (ctx->tmp_ep_blk_sc[b] > max_ep_score) max_ep_score = ctx->tmp_ep_blk_sc[b];
 
     // Step 4: Always-ON Calibrated Dual Abstention Gate
-    if (max_raw < ctx->cfg.tau_rel && rare_hits.empty() && !used_cont &&
+    const bool followup_recency_rescue = has_explicit_followup && !has_code_id && ctx->r_cnt > 0;
+    if (max_raw < ctx->cfg.tau_rel && rare_hits.empty() && !used_cont && !followup_recency_rescue &&
         !(!has_code_id && max_ep_score >= 0.45f && max_raw >= 0.13f)) {
         finish_abstain("relevance_floor");
         return;
@@ -3297,10 +3385,12 @@ void llama_noesis_halo_route_turn(
             }
             auto tail_ids = extract_identifiers(q_tail, true);
             int32_t code_q_total = 0;
+            int32_t code_q_hard  = 0;
             int32_t code_q_present = 0;
             for (const auto & qi : tail_ids) {
                 if (qi.spec >= 1.25f && qi.norm.size() >= 4) {
                     code_q_total++;
+                    if (qi.spec >= 1.40f) code_q_hard++;
                     if (identifier_match_ratio({qi}, wt_top) > 0.0f) {
                         code_q_present++;
                         continue;
@@ -3311,7 +3401,10 @@ void llama_noesis_halo_route_turn(
                     }
                 }
             }
-            if (code_q_total > 0 && code_q_present == 0 && top_m_id == 0.0f) {
+            // In explicit follow-up / coding edit instructions ("add RateLimiter to the previous code"),
+            // introducing a new CamelCase symbol (spec < 1.40) must NOT wipe recall to 0.
+            if (code_q_total > 0 && code_q_present == 0 && top_m_id == 0.0f &&
+                (!has_explicit_followup || code_q_hard > 0)) {
                 has_absent_code = true;
             }
         }
@@ -3336,7 +3429,7 @@ void llama_noesis_halo_route_turn(
             if (qi.spec >= 0.95f && qi.norm.size() >= 4 && all_alpha) nl_proper_q.push_back(qi);
         }
         std::vector<IdentEntry> absent_nl_proper;
-        if (!used_cont && !nl_proper_q.empty() && top_m_id == 0.0f) {
+        if (!used_cont && !has_explicit_followup && !nl_proper_q.empty() && top_m_id == 0.0f) {
             for (const auto & qi : nl_proper_q) {
                 ctx->dict.query_postings(hash_str_key(qi.norm, 2), ctx->block_gen.data(), ctx->block_state.data(), posts);
                 if (!posts.empty()) continue;
@@ -3390,9 +3483,11 @@ void llama_noesis_halo_route_turn(
     // Carbon MAJOR-5: Multi-entity query where top_b misses >=1 entity MUST enter flat_hybrid!
     bool multi_ent_incomplete = (q_ids.size() >= 2 && mid_map[top_b] < 0.99f);
     bool is_peaked = (!multi_ent_incomplete) && (top_adj >= ctx->cfg.tau_peak_conf) &&
-                     ((has_code_id && delta5 >= ctx->cfg.tau_peak_delta5) ||
+                     ((has_exact_code_match && delta5 >= ctx->cfg.tau_peak_delta5) ||
                       (!q_ids.empty() && delta5 >= 0.35f && top_adj >= 0.72f && mid_map[top_b] >= 0.99f));
-    int32_t k_blk_cap = std::min(64, is_peaked ? ctx->cfg.k_blk_peaked : ctx->cfg.k_blk_flat);
+    const int32_t max_recall_blks = std::min<int32_t>(64, std::max<int32_t>(1, ctx->cfg.recall_slots / std::max<int32_t>(1, ctx->P)));
+    const bool weak_followup_mode = followup_recency_rescue && max_raw < ctx->cfg.tau_rel && !used_cont;
+    int32_t k_blk_cap = std::min(max_recall_blks, is_peaked ? ctx->cfg.k_blk_peaked : (weak_followup_mode ? 8 : ctx->cfg.k_blk_flat));
     float eta_time = is_peaked ? 0.0f : ((t0 <= 8192) ? 0.12f : std::min(ctx->cfg.eta_time_flat, 0.28f));
     float min_keep = top_adj * (is_peaked ? 0.72f : 0.40f);
     bool top_active = (!hist_q) && (ctx->block_state[top_b] != LLAMA_NOESIS_STATE_SUPERSEDED);
@@ -3486,8 +3581,11 @@ void llama_noesis_halo_route_turn(
                 }
             }
             if (op0 >= 0 && op0 == op1) {
-                int64_t nb_pages[2] = {op1 + 1, op0 - 1};
-                for (int64_t np : nb_pages) {
+                const bool wide_nb = (!is_peaked && seed_count <= 2);
+                const int64_t nb_pages[4] = {op1 + 1, op0 - 1, op1 + 2, op0 - 2};
+                const int32_t nb_lim = wide_nb ? 4 : 2;
+                for (int32_t nbi = 0; nbi < nb_lim; ++nbi) {
+                    const int64_t np = nb_pages[nbi];
                     if (np < 0 || static_cast<int32_t>(selected.size()) >= k_blk_cap) continue;
                     auto it = elig_page_to_blk.find(np);
                     if (it != elig_page_to_blk.end()) {
@@ -3527,6 +3625,43 @@ void llama_noesis_halo_route_turn(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Contiguous Immediate-Previous-Turn Tier-R Bridge:
+    // In flat-hybrid / follow-up turns, use remaining unused recall slots to bridge the
+    // most recently evicted Tier-R pages right behind the GPU live window so 1-turn-ago
+    // details (code, constraints, Japanese multi-turn specs) stay verbatim and contiguous.
+    if (!is_peaked && static_cast<int32_t>(selected.size()) < max_recall_blks) {
+        const int32_t spare = max_recall_blks - static_cast<int32_t>(selected.size());
+        int32_t recency_budget = 0;
+        if (weak_followup_mode) {
+            recency_budget = std::min<int32_t>(16, spare);
+        } else if (has_explicit_followup) {
+            recency_budget = std::min<int32_t>(12, spare);
+        } else if (t0 <= 32768) {
+            recency_budget = std::min<int32_t>(6, spare);
+        }
+        if (recency_budget > 0) {
+            std::vector<int32_t> recent_r;
+            recent_r.reserve(static_cast<size_t>(std::max(0, ctx->r_cnt)));
+            for (int32_t b = ctx->r_off; b < ctx->r_off + ctx->n_r; ++b) {
+                if (!ctx->block_valid[b]) continue;
+                if (ctx->block_state[b] == LLAMA_NOESIS_STATE_REVOKED) continue;
+                if (top_active && ctx->block_state[b] == LLAMA_NOESIS_STATE_SUPERSEDED) continue;
+                if (ctx->cfg.enable_priority_decay && ctx->block_prio[b] == LLAMA_NOESIS_PRIO_P3_CASUAL) continue;
+                recent_r.push_back(b);
+            }
+            std::sort(recent_r.begin(), recent_r.end(), [&](int32_t a, int32_t b) {
+                return ctx->block_orig_page[a] > ctx->block_orig_page[b];
+            });
+            int32_t added_r = 0;
+            for (int32_t rb : recent_r) {
+                if (added_r >= recency_budget || static_cast<int32_t>(selected.size()) >= max_recall_blks) break;
+                if (sel_set.count(rb) || overlaps_selected(rb)) continue;
+                record_selected(rb);
+                added_r++;
             }
         }
     }

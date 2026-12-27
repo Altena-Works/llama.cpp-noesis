@@ -713,6 +713,89 @@ static bool test_v25_unbounded_500m_priority_decay_and_wtinylfu() {
     return true;
 }
 
+static bool test_v25_ja_coding_multiturn_recency_and_p3_guard() {
+    llama_noesis_halo_config cfg = llama_noesis_halo_default_config();
+    cfg.n_recent_blocks = 32;
+    cfg.n_mid_blocks = 32;
+    cfg.n_long_blocks = 64;
+    cfg.n_dict_blocks = 16;
+    cfg.dict_max_keys = 2048;
+
+    const int32_t n_lg = 2, hkv = 2, dh = 16, hidden = 32;
+    llama_noesis_halo_ctx * ctx = llama_noesis_halo_init(&cfg, n_lg, hkv, dh, hidden, nullptr, 0);
+    assert(ctx != nullptr);
+    const size_t init_b = llama_noesis_halo_get_metrics(ctx).host_bytes;
+
+    std::vector<float> k_ev, v_ev, h_ev;
+    std::vector<int32_t> tids;
+
+    // Older unrelated pages
+    for (int64_t pos = 0; pos < 512; pos += 16) {
+        fill_step(n_lg, hkv, dh, hidden, pos, 16, k_ev, v_ev, h_ev, tids, 10 + static_cast<int32_t>((pos / 16) % 7));
+        llama_noesis_halo_ingest_evicted(
+            ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, pos,
+            "background system telemetry summary nominal state ok");
+    }
+
+    // Immediate previous turn: Japanese technical explanation starting with "了解" + pure code block
+    const int64_t p3_before = llama_noesis_halo_get_metrics(ctx).p3_pages_total;
+    fill_step(n_lg, hkv, dh, hidden, 512, 16, k_ev, v_ev, h_ev, tids, 808);
+    llama_noesis_halo_ingest_evicted(
+        ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, 512,
+        "\xE4\xBA\x86\xE8\xA7\xA3\xE3\x81\x97\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F\xE3\x80\x82\xE9\x9D\x9E\xE5\x90\x8C\xE6\x9C\x9F\xE3\x82\xAD\xE3\x83\xA5\xE3\x83\xBC\xE3\x81\xAE\xE5\x86\x8D\xE6\x8E\xA5\xE7\xB6\x9A\xE5\x87\xA6\xE7\x90\x86\xE3\x82\x92\xE5\xAE\x9F\xE8\xA3\x85\xE3\x81\x97\xE3\x81\xBE\xE3\x81\x99\xE3\x80\x82");
+
+    fill_step(n_lg, hkv, dh, hidden, 528, 16, k_ev, v_ev, h_ev, tids, 808);
+    llama_noesis_halo_ingest_evicted(
+        ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, 528,
+        "for (int i = 0; i < n; ++i) { if (q[i] > 0) return i; }");
+
+    // Neither the polite-prefixed Japanese technical reply nor the code page may be dropped as P3_CASUAL
+    const auto m_check = llama_noesis_halo_get_metrics(ctx);
+    if (m_check.p3_pages_total != p3_before) {
+        std::fprintf(stderr, "FAIL: polite JA tech / code page misclassified as P3_CASUAL\n");
+        std::abort();
+    }
+
+    // 1. Zero-lexical-overlap Japanese meta follow-up ("一ターン前に私が言った内容を全部教えて")
+    //    MUST NOT abstain and MUST pull contiguous recent Tier-R blocks!
+    std::vector<float> q_unrel(hidden);
+    for (int32_t d = 0; d < hidden; ++d) q_unrel[d] = det_val(9123, d, 19);
+    std::vector<int32_t> qt = {9101, 9102};
+    llama_noesis_halo_route_result r_meta{};
+    llama_noesis_halo_route_turn(
+        ctx, qt.data(), 2, 1600,
+        "\xE4\xB8\x80\xE3\x82\xBF\xE3\x83\xBC\xE3\x83\xB3\xE5\x89\x8D\xE3\x81\xAB\xE7\xA7\x81\xE3\x81\x8C\xE8\xA8\x80\xE3\x81\xA3\xE3\x81\x9F\xE5\x86\x85\xE5\xAE\xB9\xE3\x82\x92\xE5\x85\xA8\xE9\x83\xA8\xE6\x95\x99\xE3\x81\x88\xE3\x81\xA6",
+        q_unrel.data(), nullptr, false, &r_meta);
+    if (r_meta.abstained || r_meta.n_blocks < 8) {
+        std::fprintf(stderr, "FAIL: JA meta follow-up abstained=%d blks=%d\n", r_meta.abstained ? 1 : 0, r_meta.n_blocks);
+        std::abort();
+    }
+
+    // 2. Coding follow-up introducing a brand-new CamelCase symbol ("さっきの実装に RateLimiter を追加して")
+    //    MUST NOT false-abstain and MUST stay in flat_hybrid with recent context!
+    std::vector<float> q_code(hidden);
+    for (int32_t d = 0; d < hidden; ++d) q_code[d] = det_val(808, d, 99);
+    llama_noesis_halo_route_result r_add{};
+    llama_noesis_halo_route_turn(
+        ctx, qt.data(), 2, 1664,
+        "\xE3\x81\x95\xE3\x81\xA3\xE3\x81\x8D\xE3\x81\xAE\xE5\xAE\x9F\xE8\xA3\x85\xE3\x81\xAB RateLimiter \xE3\x82\x92\xE8\xBF\xBD\xE5\x8A\xA0\xE3\x81\x97\xE3\x81\xA6",
+        q_code.data(), nullptr, false, &r_add);
+    if (r_add.abstained || r_add.regime != LLAMA_NOESIS_REGIME_FLAT_HYBRID || r_add.n_blocks < 8) {
+        std::fprintf(stderr, "FAIL: coding follow-up abstained=%d regime=%d blks=%d\n",
+                     r_add.abstained ? 1 : 0, r_add.regime, r_add.n_blocks);
+        std::abort();
+    }
+
+    if (llama_noesis_halo_get_metrics(ctx).host_bytes != init_b) {
+        std::fprintf(stderr, "FAIL: host_bytes grew\n");
+        std::abort();
+    }
+    std::printf("[PASS] v25_ja_coding_multiturn_recency_and_p3_guard (meta_blks=%d, add_blks=%d, host_growth=0 B)\n",
+                r_meta.n_blocks, r_add.n_blocks);
+    llama_noesis_halo_free(ctx);
+    return true;
+}
+
 int main() {
     test_chunk_invariance();
     test_o1_memory_and_adaptive_tbcr();
@@ -722,6 +805,7 @@ int main() {
     test_v24_nl_abstention_and_all_tier_revision();
     test_v25_fp64_rope_and_epoch_gather();
     test_v25_unbounded_500m_priority_decay_and_wtinylfu();
+    test_v25_ja_coding_multiturn_recency_and_p3_guard();
     std::printf("ALL NOESIS-HALO V2.5 NATIVE C++17 INVARIANTS PASSED\n");
     return 0;
 }
