@@ -34,13 +34,14 @@
 struct llama_noesis_halo_runtime {
     struct seq_state {
         llama_noesis_halo_ctx * hctx = nullptr;
-        int64_t max_evicted_pos = -1;
-        bool    recall_loaded   = false;
-        bool    routed_for_turn = false;
-        bool    needs_reroute   = false;
+        int64_t max_evicted_pos  = -1;
+        int64_t pos_epoch_offset = 0; // Cumulative physical GPU KV rebase offset (logical = physical + offset)
+        bool    recall_loaded    = false;
+        bool    routed_for_turn  = false;
+        bool    needs_reroute    = false;
         int32_t last_recall_slots = 0;
 
-        // Bounded O(1) metadata for currently live (non-evicted) GPU window tokens: pos -> (tok_id, hidden_f32)
+        // Bounded O(1) metadata for currently live (non-evicted) GPU window tokens: phys_pos -> (tok_id, hidden_f32)
         std::unordered_map<llama_pos, std::pair<llama_token, std::vector<float>>> live_meta;
 
         // Bounded O(1) recent query prompt tokens & mean hidden state for TBCR routing
@@ -56,7 +57,9 @@ struct llama_noesis_halo_runtime {
     };
 
     llama_noesis_halo_config cfg = llama_noesis_halo_default_config();
+    llama_memory_i * mem_all = nullptr;
     llama_kv_cache * kv_base = nullptr;
+    llama_kv_cache * kv_swa  = nullptr;
 
     int32_t n_global_layers = 0;
     int32_t n_kv_heads      = 0;
@@ -64,6 +67,9 @@ struct llama_noesis_halo_runtime {
     int32_t hidden_size     = 0;
     int32_t rotary_dim      = 0;
     int32_t tap_layer       = -1;
+    int32_t n_swa           = 0;
+    int32_t epoch_trigger   = 16777216; // 16.7M physical pos -> automatic GPU KV Epoch Rebase (0 = disabled)
+    double  rope_freq_base  = 0.0;
 
     std::vector<float> inv_freq;
     std::string        gist_path;
@@ -115,6 +121,9 @@ struct llama_noesis_halo_runtime {
                 hidden_size,
                 inv_freq.empty() ? nullptr : inv_freq.data(),
                 rotary_dim);
+        if (st->hctx && rope_freq_base > 0.0 && rotary_dim > 0) {
+            llama_noesis_halo_set_rope_freq_base(st->hctx, rope_freq_base);
+        }
         if (st->hctx && !gist_path.empty()) {
             if (llama_noesis_halo_load_gist_safetensors(st->hctx, gist_path.c_str())) {
                 if (!gist_attached_any) {
@@ -134,8 +143,9 @@ struct llama_noesis_halo_runtime {
             if (st.hctx) {
                 llama_noesis_halo_reset(st.hctx);
             }
-            st.max_evicted_pos = -1;
-            st.recall_loaded   = false;
+            st.max_evicted_pos  = -1;
+            st.pos_epoch_offset = 0;
+            st.recall_loaded    = false;
             st.routed_for_turn = false;
             st.needs_reroute   = false;
             st.last_recall_slots = 0;
@@ -151,10 +161,11 @@ struct llama_noesis_halo_runtime {
                 if (st.hctx) {
                     llama_noesis_halo_reset(st.hctx);
                 }
-                st.max_evicted_pos = -1;
-                st.recall_loaded   = false;
-                st.routed_for_turn = false;
-                st.needs_reroute   = false;
+                st.max_evicted_pos  = -1;
+                st.pos_epoch_offset = 0;
+                st.recall_loaded    = false;
+                st.routed_for_turn  = false;
+                st.needs_reroute    = false;
                 st.last_recall_slots = 0;
                 st.live_meta.clear();
                 st.last_prompt_tokens.clear();
@@ -170,12 +181,13 @@ struct llama_noesis_halo_runtime {
                 }
             }
             // If rollback reaches into already-evicted archive, reset archive to prevent stale divergence
-            if (st.max_evicted_pos >= 0 && (int64_t) p0 <= st.max_evicted_pos) {
+            if (st.max_evicted_pos >= 0 && ((int64_t) p0 + st.pos_epoch_offset) <= st.max_evicted_pos) {
                 if (st.hctx) {
                     llama_noesis_halo_reset(st.hctx);
                 }
-                st.max_evicted_pos = -1;
-                st.recall_loaded   = false;
+                st.max_evicted_pos  = -1;
+                st.pos_epoch_offset = 0;
+                st.recall_loaded    = false;
                 st.routed_for_turn = false;
                 st.needs_reroute   = false;
                 st.last_recall_slots = 0;
@@ -204,11 +216,27 @@ struct llama_noesis_halo_runtime {
     }
 
     void before_decode_chunk(
-            const llama_batch_ext & batch,
+            llama_batch_ext & batch,
             const llama_vocab & vocab,
             uint32_t n_ubatch) {
         if (!kv_base || batch.tokens.empty()) {
             return;
+        }
+
+        const int32_t eff_sink   = llama_noesis_halo_effective_sink_size(&cfg);
+        const int32_t live_limit = eff_sink + cfg.window_size;
+        const int32_t page_sz    = std::max<int32_t>(1, cfg.page_size);
+
+        // Translate explicit caller positions into current physical epoch frame if already rebased
+        for (auto & tok : batch.tokens) {
+            llama_seq_id sid = tok.seq_ids.empty() ? 0 : *tok.seq_ids.begin();
+            auto it_s = seqs.find(sid);
+            if (it_s != seqs.end() && it_s->second->pos_epoch_offset > 0 && tok.pos[0] >= 0) {
+                const int64_t off = it_s->second->pos_epoch_offset;
+                if ((int64_t) tok.pos[0] >= off + (int64_t) eff_sink) {
+                    tok.pos[0] = (llama_pos) ((int64_t) tok.pos[0] - off);
+                }
+            }
         }
 
         // Collect per-sequence incoming token stats
@@ -236,27 +264,79 @@ struct llama_noesis_halo_runtime {
             }
         }
 
-        const int32_t eff_sink   = llama_noesis_halo_effective_sink_size(&cfg);
-        const int32_t live_limit = eff_sink + cfg.window_size;
-        const int32_t page_sz    = std::max<int32_t>(1, cfg.page_size);
-
         for (auto & kv_pair : per_seq) {
             const llama_seq_id sid = kv_pair.first;
-            const auto & info = kv_pair.second;
+            auto & info = kv_pair.second;
             seq_state & st = get_or_create_seq(sid);
             if (!st.hctx) {
                 continue;
             }
 
-            // Track bounded recent prompt tokens when multi-token input arrives (turn boundary / prompt prefill)
+            // 0. GPU KV Epoch Rebase: prevents int32 llama_pos exhaustion across 500M..inf tokens
+            //    while keeping attention sinks [0..eff_sink) fixed and SWA+Global RoPE phase-exact.
+            if (mem_all && epoch_trigger > 0) {
+                const llama_pos pmax_kv = kv_base->seq_pos_max(sid);
+                if (pmax_kv >= (llama_pos) epoch_trigger) {
+                    if (st.recall_loaded) {
+                        kv_base->halo_clear_recall_cells(sid);
+                        st.recall_loaded     = false;
+                        st.routed_for_turn   = false;
+                        st.needs_reroute     = true;
+                        st.last_recall_slots = 0;
+                    }
+                    std::vector<std::pair<llama_pos, uint32_t>> act_reb;
+                    kv_base->halo_collect_active_cells(sid, act_reb);
+                    llama_pos win_min_phys = std::numeric_limits<llama_pos>::max();
+                    for (const auto & pc : act_reb) {
+                        if ((int32_t) pc.first >= eff_sink && pc.first < win_min_phys) {
+                            win_min_phys = pc.first;
+                        }
+                    }
+                    const int32_t safe_base = eff_sink + std::max<int32_t>({ cfg.recall_slots + 256, n_swa + 256, 4096 });
+                    if (win_min_phys != std::numeric_limits<llama_pos>::max() && (int32_t) win_min_phys > safe_base) {
+                        const llama_pos delta = win_min_phys - (llama_pos) safe_base;
+                        if (kv_swa) {
+                            kv_swa->seq_rm(sid, (llama_pos) eff_sink, win_min_phys);
+                        }
+                        mem_all->seq_add(sid, win_min_phys, -1, -delta);
+                        st.pos_epoch_offset += (int64_t) delta;
+
+                        std::unordered_map<llama_pos, std::pair<llama_token, std::vector<float>>> new_meta;
+                        new_meta.reserve(st.live_meta.size());
+                        for (auto & kv_m : st.live_meta) {
+                            llama_pos np = (kv_m.first >= win_min_phys) ? (kv_m.first - delta) : kv_m.first;
+                            new_meta.emplace(np, std::move(kv_m.second));
+                        }
+                        st.live_meta.swap(new_meta);
+
+                        for (auto & tok : batch.tokens) {
+                            llama_seq_id tsid = tok.seq_ids.empty() ? 0 : *tok.seq_ids.begin();
+                            if (tsid == sid && tok.pos[0] >= win_min_phys) {
+                                tok.pos[0] -= delta;
+                            }
+                        }
+                        if (info.min_pos != std::numeric_limits<llama_pos>::max() && info.min_pos >= win_min_phys) {
+                            info.min_pos -= delta;
+                        }
+                        if (info.max_pos >= win_min_phys) {
+                            info.max_pos -= delta;
+                        }
+                        LLAMA_LOG_INFO(
+                            "llama_noesis_halo: epoch rebase seq=%d delta=%d new_epoch_offset=%lld\n",
+                            sid, (int) delta, (long long) st.pos_epoch_offset);
+                    }
+                }
+            }
+
+            // Track bounded recent prompt tokens (tail ~96 tok = actual question/turn tail, not preceding doc filler)
             if (info.n_in > 1 && !info.tokens.empty()) {
                 for (llama_token tid : info.tokens) {
                     st.last_prompt_tokens.push_back(tid);
                 }
-                if (st.last_prompt_tokens.size() > 512) {
+                if (st.last_prompt_tokens.size() > 96) {
                     st.last_prompt_tokens.erase(
                         st.last_prompt_tokens.begin(),
-                        st.last_prompt_tokens.begin() + (ptrdiff_t)(st.last_prompt_tokens.size() - 512));
+                        st.last_prompt_tokens.begin() + (ptrdiff_t)(st.last_prompt_tokens.size() - 96));
                 }
                 st.needs_reroute   = true;
                 st.routed_for_turn = false;
@@ -333,22 +413,60 @@ struct llama_noesis_halo_runtime {
                                     st.live_meta.erase(it_m);
                                 }
                             }
-                            const std::string utf8_text = detokenize_tokens(vocab, tids.data(), tids.size());
-                            llama_noesis_halo_ingest_evicted(
-                                    st.hctx,
-                                    k_ev.data(),
-                                    v_ev.data(),
-                                    h_ev.data(),
-                                    tids.data(),
-                                    n_ev,
-                                    (int64_t) evict_pos[0],
-                                    utf8_text.empty() ? nullptr : utf8_text.c_str());
-                            st.max_evicted_pos = std::max<int64_t>(st.max_evicted_pos, (int64_t) evict_pos.back());
+                            if (rotary_dim > 0 && st.pos_epoch_offset != 0) {
+                                llama_noesis_halo_rotate_k_f32(
+                                        st.hctx, k_ev.data(),
+                                        n_global_layers * n_kv_heads * n_ev,
+                                        st.pos_epoch_offset);
+                            }
+                            // Ingest per page_sz chunk so every sealed page receives its exact detokenized UTF-8 slice
+                            std::vector<float> k_pg;
+                            std::vector<float> v_pg;
+                            for (int32_t off = 0; off < n_ev; off += page_sz) {
+                                const int32_t chunk = std::min<int32_t>(page_sz, n_ev - off);
+                                const std::string page_utf8 = detokenize_tokens(vocab, tids.data() + off, (size_t) chunk);
+                                const float * k_ptr = k_ev.data();
+                                const float * v_ptr = v_ev.data();
+                                if (off != 0 || chunk != n_ev) {
+                                    k_pg.resize((size_t) n_global_layers * (size_t) n_kv_heads * (size_t) chunk * (size_t) head_dim);
+                                    v_pg.resize(k_pg.size());
+                                    for (int32_t li = 0; li < n_global_layers; ++li) {
+                                        for (int32_t h = 0; h < n_kv_heads; ++h) {
+                                            const size_t base_src = ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) n_ev + (size_t) off;
+                                            const size_t base_dst = ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) chunk;
+                                            std::memcpy(
+                                                k_pg.data() + base_dst * (size_t) head_dim,
+                                                k_ev.data() + base_src * (size_t) head_dim,
+                                                (size_t) chunk * (size_t) head_dim * sizeof(float));
+                                            std::memcpy(
+                                                v_pg.data() + base_dst * (size_t) head_dim,
+                                                v_ev.data() + base_src * (size_t) head_dim,
+                                                (size_t) chunk * (size_t) head_dim * sizeof(float));
+                                        }
+                                    }
+                                    k_ptr = k_pg.data();
+                                    v_ptr = v_pg.data();
+                                }
+                                const int64_t start_pos_log = (int64_t) evict_pos[off] + st.pos_epoch_offset;
+                                llama_noesis_halo_ingest_evicted_ex(
+                                        st.hctx,
+                                        k_ptr,
+                                        v_ptr,
+                                        h_ev.data() + (size_t) off * (size_t) hidden_size,
+                                        tids.data() + off,
+                                        chunk,
+                                        start_pos_log,
+                                        page_utf8.empty() ? nullptr : page_utf8.c_str(),
+                                        LLAMA_NOESIS_PRIO_AUTO);
+                            }
+                            const int64_t start_pos_log = (int64_t) evict_pos[0] + st.pos_epoch_offset;
+                            st.max_evicted_pos = std::max<int64_t>(st.max_evicted_pos, (int64_t) evict_pos.back() + st.pos_epoch_offset);
                             const llama_noesis_halo_metrics mev = llama_noesis_halo_get_metrics(st.hctx);
                             LLAMA_LOG_DEBUG(
-                                "llama_noesis_halo: evict seq=%d n=%d pos=[%d..%d] pages=%lld (R=%d M=%d L=%d D=%d)\n",
-                                sid, n_ev, (int) evict_pos.front(), (int) evict_pos.back(),
-                                (long long) mev.sealed_pages_total, mev.r_cnt, mev.m_cnt, mev.l_cnt, mev.d_cnt);
+                                "llama_noesis_halo: evict seq=%d n=%d log_pos=[%lld..%lld] pages=%lld (R=%d M=%d L=%d XL=%d D=%d[P0=%d,P1=%d])\n",
+                                sid, n_ev, (long long) start_pos_log, (long long) ((int64_t) evict_pos.back() + st.pos_epoch_offset),
+                                (long long) mev.sealed_pages_total, mev.r_cnt, mev.m_cnt, mev.l_cnt, mev.xl_cnt,
+                                mev.d_cnt, mev.d_p0_cnt, mev.d_p1_cnt);
                         }
                         kv_base->halo_evict_cells(sid, evict_cells);
                         if (info.n_in > 1 || had_recall_before_evict || !st.routed_for_turn) {
@@ -375,12 +493,13 @@ struct llama_noesis_halo_runtime {
                     st.last_recall_slots = 0;
                 }
 
-                // Determine current position horizon t0
+                // Determine current physical & logical position horizon t0
                 llama_pos t0_pos = info.min_pos;
                 if (t0_pos == std::numeric_limits<llama_pos>::max() || t0_pos <= 0) {
                     llama_pos pmax = kv_base->seq_pos_max(sid);
-                    t0_pos = (pmax >= 0) ? (pmax + 1) : (llama_pos) (st.max_evicted_pos + 1);
+                    t0_pos = (pmax >= 0) ? (pmax + 1) : (llama_pos) std::max<int64_t>(0, st.max_evicted_pos - st.pos_epoch_offset + 1);
                 }
+                const int64_t t0_logical = (int64_t) t0_pos + st.pos_epoch_offset;
 
                 // Build query token list (prefer recent prompt tail)
                 const std::vector<llama_token> & q_src =
@@ -400,7 +519,7 @@ struct llama_noesis_halo_runtime {
                         st.hctx,
                         q_tids.empty() ? nullptr : q_tids.data(),
                         (int32_t) q_tids.size(),
-                        (int64_t) t0_pos,
+                        t0_logical,
                         q_text.empty() ? nullptr : q_text.c_str(),
                         q_hid,
                         nullptr,
@@ -426,10 +545,10 @@ struct llama_noesis_halo_runtime {
                             for (int32_t h = 0; h < n_kv_heads; ++h) {
                                 float * kd = k_all.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) max_budget * (size_t) head_dim;
                                 float * vd = v_all.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) max_budget * (size_t) head_dim;
-                                int32_t g = llama_noesis_halo_gather_blocks_kv(
+                                int32_t g = llama_noesis_halo_gather_blocks_kv_epoch(
                                         st.hctx, li, h,
                                         rres.blocks, rres.n_blocks,
-                                        (int64_t) t0_pos, max_budget,
+                                        t0_logical, st.pos_epoch_offset, max_budget,
                                         kd, vd,
                                         (li == 0 && h == 0) ? log_m.data() : nullptr,
                                         (li == 0 && h == 0) ? pos64.data() : nullptr);
@@ -516,7 +635,8 @@ struct llama_noesis_halo_runtime {
 
         const size_t max_live_entries = (size_t) (llama_noesis_halo_effective_sink_size(&cfg) + cfg.window_size + 2048);
 
-        // Update per-sequence O(1) live token/hidden metadata and rolling query hidden mean
+        // Update per-sequence O(1) live token/hidden metadata and rolling tail query hidden mean (last <=64 tok)
+        const uint32_t q_tail_start = (ubatch.n_tokens > 64) ? (ubatch.n_tokens - 64) : 0;
         std::unordered_map<llama_seq_id, std::pair<std::vector<float>, int32_t>> seq_h_sum;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             const llama_seq_id sid = ubatch.seq_id[i][0];
@@ -530,15 +650,17 @@ struct llama_noesis_halo_runtime {
                 entry.second.assign(
                     h_buf.data() + (size_t) i * (size_t) hidden_size,
                     h_buf.data() + (size_t) (i + 1) * (size_t) hidden_size);
-                auto & acc = seq_h_sum[sid];
-                if (acc.first.empty()) {
-                    acc.first.assign((size_t) hidden_size, 0.0f);
+                if (i >= q_tail_start) {
+                    auto & acc = seq_h_sum[sid];
+                    if (acc.first.empty()) {
+                        acc.first.assign((size_t) hidden_size, 0.0f);
+                    }
+                    const float * src = entry.second.data();
+                    for (int32_t d = 0; d < hidden_size; ++d) {
+                        acc.first[d] += src[d];
+                    }
+                    acc.second++;
                 }
-                const float * src = entry.second.data();
-                for (int32_t d = 0; d < hidden_size; ++d) {
-                    acc.first[d] += src[d];
-                }
-                acc.second++;
             }
 
             // Hard O(1) cap safeguard on live_meta
@@ -1146,6 +1268,7 @@ llama_context::llama_context(
         llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_recent_blocks", halo_cfg.n_recent_blocks);
         llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_mid_blocks",    halo_cfg.n_mid_blocks);
         llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_long_blocks",   halo_cfg.n_long_blocks);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_xl_blocks",     halo_cfg.n_xl_blocks);
         llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_dict_blocks",   halo_cfg.n_dict_blocks);
         llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.dict_max_keys",   halo_cfg.dict_max_keys);
 
@@ -1183,8 +1306,10 @@ llama_context::llama_context(
     // Attach Noesis-Halo v2 runtime controller to Global KV cache when eligible & allocated
     if (halo_candidate && memory && !model.no_alloc()) {
         llama_kv_cache * kv_base = nullptr;
+        llama_kv_cache * kv_swa  = nullptr;
         if (auto * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
             kv_base = kv_iswa->get_base();
+            kv_swa  = kv_iswa->get_swa();
         } else if (auto * kv_plain = dynamic_cast<llama_kv_cache *>(memory.get())) {
             kv_base = kv_plain;
         }
@@ -1216,23 +1341,32 @@ llama_context::llama_context(
             if (uniform) {
                 auto rt = std::make_unique<llama_noesis_halo_runtime>();
                 rt->cfg             = halo_cfg;
+                rt->mem_all         = memory.get();
                 rt->kv_base         = kv_base;
+                rt->kv_swa          = kv_swa;
                 rt->n_global_layers = (int32_t) layer_ids.size();
                 rt->n_kv_heads      = hkv0;
                 rt->head_dim        = dh0;
                 rt->hidden_size     = (int32_t) hparams.n_embd;
                 rt->tap_layer       = cparams.noesis_halo_tap_layer;
+                rt->n_swa           = (int32_t) hparams.n_swa;
+                if (const char * ep_env = std::getenv("LLAMA_NOESIS_HALO_EPOCH_TRIGGER")) {
+                    int32_t v = std::atoi(ep_env);
+                    if (v == 0 || v >= 8192) rt->epoch_trigger = v;
+                }
 
                 // Configure RoPE convention (NoPE vs NEOX split-half vs NORM interleaved)
                 const char * rope_label = "NoPE";
                 const uint32_t n_rot_global = hparams.n_rot(layer_ids[0]);
                 if (any_rope && n_rot_global > 0 && cparams.rope_freq_base > 0.0f) {
                     rt->rotary_dim = std::min<int32_t>((int32_t) n_rot_global, dh0);
+                    rt->rope_freq_base = (double) cparams.rope_freq_base;
                     rt->cfg.rope_interleaved = (hparams.rope_type == LLAMA_ROPE_TYPE_NORM);
                     const int32_t half_r = rt->rotary_dim / 2;
                     rt->inv_freq.resize((size_t) half_r);
+                    const double log2_scale = -2.0 * std::log2(rt->rope_freq_base) / (double) rt->rotary_dim;
                     for (int32_t j = 0; j < half_r; ++j) {
-                        rt->inv_freq[j] = std::pow(cparams.rope_freq_base, -2.0f * (float) j / (float) rt->rotary_dim);
+                        rt->inv_freq[j] = (float) std::exp2((double) j * log2_scale);
                     }
                     rope_label = rt->cfg.rope_interleaved ? "NORM" : "NEOX";
                 } else {
@@ -1259,9 +1393,15 @@ llama_context::llama_context(
                 }
 
                 auto * rt_raw = rt.get();
+                const int32_t eff_sink_init = llama_noesis_halo_effective_sink_size(&rt->cfg);
                 kv_base->halo_enable(
                     [rt_raw]() { rt_raw->on_clear(); },
-                    [rt_raw](llama_seq_id sid, llama_pos p0, llama_pos p1) { rt_raw->on_seq_rm(sid, p0, p1); });
+                    [rt_raw](llama_seq_id sid, llama_pos p0, llama_pos p1) { rt_raw->on_seq_rm(sid, p0, p1); },
+                    [rt_raw](llama_seq_id sid) -> int64_t {
+                        auto it = rt_raw->seqs.find(sid);
+                        return (it != rt_raw->seqs.end()) ? it->second->pos_epoch_offset : 0;
+                    },
+                    eff_sink_init);
 
                 // Eagerly initialize seq 0 so companion gist is validated at startup and metrics are ready immediately
                 rt->get_or_create_seq(0);
@@ -3205,10 +3345,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     return decode_single_chunk(batch_inp);
 }
 
-int llama_context::decode_single_chunk(const llama_batch_ext & batch_inp) {
+int llama_context::decode_single_chunk(const llama_batch_ext & batch_inp_ro) {
+    std::unique_ptr<llama_batch_ext> batch_mut;
+    const llama_batch_ext * batch_ptr = &batch_inp_ro;
     if (halo) {
-        halo->before_decode_chunk(batch_inp, model.vocab, cparams.n_ubatch);
+        batch_mut = std::make_unique<llama_batch_ext>(batch_inp_ro);
+        halo->before_decode_chunk(*batch_mut, model.vocab, cparams.n_ubatch);
+        batch_ptr = batch_mut.get();
     }
+    const llama_batch_ext & batch_inp = *batch_ptr;
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
@@ -6064,6 +6209,14 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     mem->clear(data);
 }
 
+static inline llama_pos halo_log_to_phys_pos(int64_t pos_log, int64_t off, int32_t eff_sink) {
+    if (pos_log < (int64_t) eff_sink) {
+        return (llama_pos) std::max<int64_t>(0, pos_log);
+    }
+    const int64_t p = std::max<int64_t>((int64_t) eff_sink, pos_log - off);
+    return (llama_pos) std::min<int64_t>(p, (int64_t) std::numeric_limits<llama_pos>::max());
+}
+
 bool llama_memory_seq_rm(
         llama_memory_t mem,
           llama_seq_id seq_id,
@@ -6071,6 +6224,33 @@ bool llama_memory_seq_rm(
              llama_pos p1) {
     if (!mem) {
         return true;
+    }
+
+    if (seq_id >= 0) {
+        const int64_t off = mem->halo_get_epoch_offset(seq_id);
+        if (off > 0) {
+            if (p0 <= 0 && p1 < 0) {
+                return mem->seq_rm(seq_id, -1, -1);
+            }
+            const int32_t eff_sink = mem->halo_get_sink_size();
+            const int64_t lp0      = (p0 < 0) ? 0 : (int64_t) p0;
+            const bool    open_end = (p1 < 0);
+            const int64_t lp1      = open_end ? std::numeric_limits<int64_t>::max() : (int64_t) p1;
+
+            if (lp0 < (int64_t) eff_sink) {
+                const llama_pos sink_end = (llama_pos) std::min<int64_t>(lp1, (int64_t) eff_sink);
+                const llama_pos pp1 = open_end ? -1 : halo_log_to_phys_pos(lp1, off, eff_sink);
+                bool res = mem->seq_rm(seq_id, (llama_pos) lp0, sink_end);
+                if (open_end || pp1 > (llama_pos) eff_sink) {
+                    res = res && mem->seq_rm(seq_id, (llama_pos) eff_sink, pp1);
+                }
+                return res;
+            }
+
+            const llama_pos pp0 = halo_log_to_phys_pos(lp0, off, eff_sink);
+            const llama_pos pp1 = open_end ? -1 : halo_log_to_phys_pos(lp1, off, eff_sink);
+            return mem->seq_rm(seq_id, pp0, pp1);
+        }
     }
 
     return mem->seq_rm(seq_id, p0, p1);
@@ -6084,6 +6264,17 @@ void llama_memory_seq_cp(
              llama_pos p1) {
     if (!mem) {
         return;
+    }
+
+    if (seq_id_src >= 0) {
+        const int64_t off = mem->halo_get_epoch_offset(seq_id_src);
+        if (off > 0 && !(p0 <= 0 && p1 < 0)) {
+            const int32_t eff_sink = mem->halo_get_sink_size();
+            const llama_pos pp0 = (p0 < 0) ? -1 : halo_log_to_phys_pos((int64_t) p0, off, eff_sink);
+            const llama_pos pp1 = (p1 < 0) ? -1 : halo_log_to_phys_pos((int64_t) p1, off, eff_sink);
+            mem->seq_cp(seq_id_src, seq_id_dst, pp0, pp1);
+            return;
+        }
     }
 
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
@@ -6109,6 +6300,17 @@ void llama_memory_seq_add(
         return;
     }
 
+    if (seq_id >= 0) {
+        const int64_t off = mem->halo_get_epoch_offset(seq_id);
+        if (off > 0 && !(p0 <= 0 && p1 < 0)) {
+            const int32_t eff_sink = mem->halo_get_sink_size();
+            const llama_pos pp0 = (p0 < 0) ? -1 : halo_log_to_phys_pos((int64_t) p0, off, eff_sink);
+            const llama_pos pp1 = (p1 < 0) ? -1 : halo_log_to_phys_pos((int64_t) p1, off, eff_sink);
+            mem->seq_add(seq_id, pp0, pp1, delta);
+            return;
+        }
+    }
+
     mem->seq_add(seq_id, p0, p1, delta);
 }
 
@@ -6122,6 +6324,17 @@ void llama_memory_seq_div(
         return;
     }
 
+    if (seq_id >= 0) {
+        const int64_t off = mem->halo_get_epoch_offset(seq_id);
+        if (off > 0 && !(p0 <= 0 && p1 < 0)) {
+            const int32_t eff_sink = mem->halo_get_sink_size();
+            const llama_pos pp0 = (p0 < 0) ? -1 : halo_log_to_phys_pos((int64_t) p0, off, eff_sink);
+            const llama_pos pp1 = (p1 < 0) ? -1 : halo_log_to_phys_pos((int64_t) p1, off, eff_sink);
+            mem->seq_div(seq_id, pp0, pp1, d);
+            return;
+        }
+    }
+
     mem->seq_div(seq_id, p0, p1, d);
 }
 
@@ -6132,7 +6345,15 @@ llama_pos llama_memory_seq_pos_min(
         return -1;
     }
 
-    return mem->seq_pos_min(seq_id);
+    llama_pos p = mem->seq_pos_min(seq_id);
+    if (p >= 0 && seq_id >= 0) {
+        const int64_t off = mem->halo_get_epoch_offset(seq_id);
+        if (off > 0 && p >= mem->halo_get_sink_size()) {
+            const int64_t pl = (int64_t) p + off;
+            p = (llama_pos) std::min<int64_t>(pl, (int64_t) std::numeric_limits<llama_pos>::max());
+        }
+    }
+    return p;
 }
 
 llama_pos llama_memory_seq_pos_max(
@@ -6142,7 +6363,15 @@ llama_pos llama_memory_seq_pos_max(
         return -1;
     }
 
-    return mem->seq_pos_max(seq_id);
+    llama_pos p = mem->seq_pos_max(seq_id);
+    if (p >= 0 && seq_id >= 0) {
+        const int64_t off = mem->halo_get_epoch_offset(seq_id);
+        if (off > 0 && p >= mem->halo_get_sink_size()) {
+            const int64_t pl = (int64_t) p + off;
+            p = (llama_pos) std::min<int64_t>(pl, (int64_t) std::numeric_limits<llama_pos>::max());
+        }
+    }
+    return p;
 }
 
 bool llama_memory_can_shift(llama_memory_t mem) {

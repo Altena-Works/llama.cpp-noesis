@@ -280,9 +280,21 @@ public:
 
     using halo_clear_cb  = std::function<void()>;
     using halo_seq_rm_cb = std::function<void(llama_seq_id seq_id, llama_pos p0, llama_pos p1)>;
+    using halo_epoch_cb  = std::function<int64_t(llama_seq_id seq_id)>;
 
-    void halo_enable(halo_clear_cb on_clear, halo_seq_rm_cb on_seq_rm);
+    void halo_enable(
+            halo_clear_cb  on_clear,
+            halo_seq_rm_cb on_seq_rm,
+            halo_epoch_cb  on_epoch_offset = {},
+            int32_t        sink_size       = 0);
     bool halo_is_enabled() const { return !v_cell_log_m.empty(); }
+
+    int64_t halo_get_epoch_offset(llama_seq_id seq_id) const override {
+        return halo_on_epoch_offset ? halo_on_epoch_offset(seq_id) : 0;
+    }
+    int32_t halo_get_sink_size() const override {
+        return halo_sink_size;
+    }
 
     // returns active non-recall cells for seq_id ordered by ascending pos
     void halo_collect_active_cells(llama_seq_id seq_id, std::vector<std::pair<llama_pos, uint32_t>> & out) const;
@@ -398,6 +410,8 @@ private:
     std::vector<std::vector<uint8_t>> v_cell_is_recall;
     halo_clear_cb                     halo_on_clear;
     halo_seq_rm_cb                    halo_on_seq_rm;
+    halo_epoch_cb                     halo_on_epoch_offset;
+    int32_t                           halo_sink_size = 0;
 
     size_t total_size() const;
 

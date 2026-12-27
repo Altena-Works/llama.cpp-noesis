@@ -6345,106 +6345,98 @@ static float rope_yarn_ramp(const float low, const float high, const int i0) {
 
 // YaRN algorithm based on LlamaYaRNScaledRotaryEmbedding.py from https://github.com/jquesnelle/yarn
 // MIT licensed. Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.
+// FP64 phase + 2-term Cody-Waite 2*pi reduction prevents float32 phase collapse at pos > 2^24 (10M..2B+ tokens).
 static void rope_yarn(
-    float theta_extrap, float freq_scale, float corr_dims[2], int64_t i0, float ext_factor, float mscale,
+    double theta_extrap, float freq_scale, float corr_dims[2], int64_t i0, float ext_factor, float mscale,
     float * cos_theta, float * sin_theta) {
-    // Get n-d rotational scaling corrected for extrapolation
-    float theta_interp = freq_scale * theta_extrap;
-    float theta = theta_interp;
+    // Get n-d rotational scaling corrected for extrapolation in FP64
+    const double theta_interp = (double) freq_scale * theta_extrap;
+    double theta = theta_interp;
     if (ext_factor != 0.0f) {
-        float ramp_mix = rope_yarn_ramp(corr_dims[0], corr_dims[1], i0) * ext_factor;
-        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
+        const double ramp_mix = (double) rope_yarn_ramp(corr_dims[0], corr_dims[1], (int) i0) * (double) ext_factor;
+        theta = theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
 
         // Get n-d magnitude scaling corrected for interpolation
         mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
     }
-    *cos_theta = cosf(theta) * mscale;
-    *sin_theta = sinf(theta) * mscale;
+    constexpr double INV_TWO_PI = 0.15915494309189533577;
+    constexpr double TWO_PI_HI  = 6.28318530717958623200;
+    constexpr double TWO_PI_LO  = 2.449293598294706414e-16;
+    const double k = std::rint(theta * INV_TWO_PI);
+    const float theta_red = (float) (std::fma(-k, TWO_PI_HI, theta) - k * TWO_PI_LO);
+    *cos_theta = cosf(theta_red) * mscale;
+    *sin_theta = sinf(theta_red) * mscale;
 }
 
 static void ggml_rope_cache_init(
-     float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
-     float * cache, float sin_sign, float theta_scale) {
+     double theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
+     float * cache, float sin_sign, double log2_theta_scale) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
-    float theta = theta_base;
     for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
-        const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
+        const double ff = freq_factors ? (double) freq_factors[i0/2] : 1.0;
+        const double theta = theta_base * std::exp2((double) (i0 >> 1) * log2_theta_scale);
         rope_yarn(
             theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]
         );
         cache[i0 + 1] *= sin_sign;
-
-        theta *= theta_scale;
     }
 }
 
 static void ggml_mrope_cache_init(
-     float theta_base_t, float theta_base_h, float theta_base_w, float theta_base_e, int sections[4], bool is_imrope, bool indep_sects,
+     double theta_base_t, double theta_base_h, double theta_base_w, double theta_base_e, int sections[4], bool is_imrope, bool indep_sects,
      float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
-     float * cache, float sin_sign, float theta_scale) {
+     float * cache, float sin_sign, double log2_theta_scale) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
-    float theta_t = theta_base_t;
-    float theta_h = theta_base_h;
-    float theta_w = theta_base_w;
-    float theta_e = theta_base_e;  // extra position id for vision encoder
     int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
     int sec_w = sections[1] + sections[0];
     int sec_e = sections[2] + sec_w;
     GGML_ASSERT(sect_dims <= ne0);
 
     for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
-        const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
+        const double ff = freq_factors ? (double) freq_factors[i0/2] : 1.0;
 
         int sector = (i0 / 2) % sect_dims;
+        int exp_idx = (int) (i0 >> 1);
         if (indep_sects) {
-            // compute theta independently for each dim sections
-            // (i.e. reset corresponding theta when `i0` go from one section to another)
-            if (sector == 0) {
-                theta_t = theta_base_t;
-            }
-            else if (sector == sections[0]) {
-                theta_h = theta_base_h;;
-            }
-            else if (sector == sec_w) {
-                theta_w = theta_base_w;
-            }
-            else if (sector == sec_e) {
-                theta_e = theta_base_e;
+            if (sector < sections[0]) {
+                exp_idx = sector;
+            } else if (sector < sec_w) {
+                exp_idx = sector - sections[0];
+            } else if (sector < sec_e) {
+                exp_idx = sector - sec_w;
+            } else {
+                exp_idx = sector - sec_e;
             }
         }
 
-        float theta = theta_t;
+        double base_pos = theta_base_t;
         if (is_imrope) { // qwen3vl apply interleaved mrope
             if (sector % 3 == 1 && sector < 3 * sections[1]) {
-                theta = theta_h;
+                base_pos = theta_base_h;
             } else if (sector % 3 == 2 && sector < 3 * sections[2]) {
-                theta = theta_w;
+                base_pos = theta_base_w;
             } else if (sector % 3 == 0 && sector < 3 * sections[0]) {
-                theta = theta_t;
+                base_pos = theta_base_t;
             } else {
-                theta = theta_e;
+                base_pos = theta_base_e;
             }
         } else {
             if (sector >= sections[0] && sector < sec_w) {
-                theta = theta_h;
+                base_pos = theta_base_h;
             }
             else if (sector >= sec_w && sector < sec_w + sections[2]) {
-                theta = theta_w;
+                base_pos = theta_base_w;
             }
             else if (sector >= sec_w + sections[2]) {
-                theta = theta_e;
+                base_pos = theta_base_e;
             }
         }
 
+        const double theta = base_pos * std::exp2((double) exp_idx * log2_theta_scale);
         rope_yarn(
             theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]
         );
         cache[i0 + 1] *= sin_sign;
-
-        theta_t *= theta_scale;
-        theta_w *= theta_scale;
-        theta_h *= theta_scale;
-        theta_e *= theta_scale;
     }
 }
 
@@ -6530,7 +6522,7 @@ static void ggml_compute_forward_rope_flt(
     // row index used to determine which thread to use
     int ir = 0;
 
-    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    const double log2_theta_scale = -2.0 * std::log2((double) freq_base) / (double) n_dims;
 
     float corr_dims[2];
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, truncate, corr_dims);
@@ -6574,7 +6566,7 @@ static void ggml_compute_forward_rope_flt(
                 if (last_i2 != i2) {
                     if (!mrope_used) {
                         const int64_t p = pos[i2];
-                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        ggml_rope_cache_init((double) p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, log2_theta_scale);
                     }
                     else {
                         const int64_t p_t = pos[i2];
@@ -6582,8 +6574,8 @@ static void ggml_compute_forward_rope_flt(
                         const int64_t p_w = pos[i2 + ne2 * 2];
                         const int64_t p_e = pos[i2 + ne2 * 3];
                         ggml_mrope_cache_init(
-                            p_t, p_h, p_w, p_e, sections, is_imrope, is_vision,
-                            freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                            (double) p_t, (double) p_h, (double) p_w, (double) p_e, sections, is_imrope, is_vision,
+                            freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, log2_theta_scale);
                     }
 
                     last_i2 = i2;

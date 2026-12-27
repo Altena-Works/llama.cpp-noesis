@@ -2072,7 +2072,7 @@ llama_tokens format_prompt_infill(
     // [FIM_PRE]prefix[FIM_SUF]suffix[FIM_MID]prompt
     //
     llama_tokens extra_tokens;
-    extra_tokens.reserve(n_ctx);
+    extra_tokens.reserve(std::min<int>(std::max<int>(0, n_ctx), 131072));
 
     auto tokens_prefix = tokenize_mixed(vocab, input_prefix, false, false);
     auto tokens_suffix = tokenize_mixed(vocab, input_suffix, false, false);

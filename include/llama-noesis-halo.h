@@ -37,11 +37,20 @@ extern "C" {
 #endif
 
 typedef enum llama_noesis_tier {
-    LLAMA_NOESIS_TIER_R = 0, // 1x raw evicted ring
-    LLAMA_NOESIS_TIER_M = 1, // 4x phase-aligned coarsened ring
-    LLAMA_NOESIS_TIER_L = 2, // 16x priority-evicted macro pyramid
-    LLAMA_NOESIS_TIER_D = 3, // 1x verbatim identifier/fact pinned protection
+    LLAMA_NOESIS_TIER_R  = 0, // 1x raw evicted ring
+    LLAMA_NOESIS_TIER_M  = 1, // 4x phase-aligned coarsened ring
+    LLAMA_NOESIS_TIER_L  = 2, // 16x phase-aligned coarsened ring
+    LLAMA_NOESIS_TIER_D  = 3, // 1x verbatim priority-protected pin bank
+    LLAMA_NOESIS_TIER_XL = 4, // 64x ACT-R time-decayed priority macro pyramid
 } llama_noesis_tier;
+
+typedef enum llama_noesis_priority_class {
+    LLAMA_NOESIS_PRIO_P0_USER   = 0,   // User directives, corrections, constraints, key points
+    LLAMA_NOESIS_PRIO_P1_TERM   = 1,   // Recurring terminology, definitions, high-specificity codes
+    LLAMA_NOESIS_PRIO_P2_NORMAL = 2,   // Normal substantive context
+    LLAMA_NOESIS_PRIO_P3_CASUAL = 3,   // Casual chitchat, phatic acknowledgements, one-off filler
+    LLAMA_NOESIS_PRIO_AUTO      = 255, // Auto-classify from text & W-TinyLFU sketch
+} llama_noesis_priority_class;
 
 typedef enum llama_noesis_belief_state {
     LLAMA_NOESIS_STATE_EMPTY      = 0, // 00
@@ -103,6 +112,20 @@ typedef struct llama_noesis_halo_config {
     bool    enable_phase_aligned_coarsening;
     bool    rope_interleaved; // false = NEOX split-half (j, j+half); true = NORM interleaved (2j, 2j+1)
     int32_t rephase_recall_beyond; // default 16384; <= 0 disables (NoPE)
+
+    // Unbounded Context (500M -> inf) Stationary Statistics, Tier-XL & ACT-R Priority Decay
+    int32_t n_xl_blocks;       // default 512 (Tier-XL: 64x priority-evicted macro pyramid; 0 = Tier-L priority fallback)
+    int32_t xl_anchors;        // default 2
+    int32_t idf_window_pages;  // default 16384 (synchronized halving period for N_eff, CMS, and dict df_dec)
+    int32_t dk_reset_pages;    // default 8192 (W-TinyLFU 1-bit Bloom Doorkeeper reset period)
+    int32_t ema_warmup_tokens; // default 65536 (exact Welford mean <=64K, stationary EMA alpha=1/65536 beyond)
+    float   decay_tau_pages;   // default 256.0f (ACT-R log-time scale = 4,096 tokens)
+    float   beta_decay_p0;     // default 0.02f (P0 user directives: near-immortal)
+    float   beta_decay_p1;     // default 0.07f (P1 terminology: slow decay)
+    float   beta_decay_p2;     // default 0.20f (P2 normal discussion)
+    float   beta_decay_p3;     // default 0.45f (P3 casual chatter: aggressive decay)
+    float   hit_decay_pages;   // default 65536.0f (lazy exponential decay scale for hit counts)
+    bool    enable_priority_decay; // default true
 } llama_noesis_halo_config;
 
 typedef struct llama_noesis_halo_metrics {
@@ -121,6 +144,12 @@ typedef struct llama_noesis_halo_metrics {
     bool     last_used_continuity;
     bool     gist_encoder_attached;
     int32_t  gist_d_vec;
+    int32_t  xl_cnt;
+    int32_t  d_p0_cnt;
+    int32_t  d_p1_cnt;
+    int64_t  p0_pages_total;
+    int64_t  p1_pages_total;
+    int64_t  p3_pages_total;
 } llama_noesis_halo_metrics;
 
 typedef struct llama_noesis_halo_route_result {
@@ -158,11 +187,32 @@ LLAMA_API void llama_noesis_halo_free(llama_noesis_halo_ctx * ctx);
 LLAMA_API void llama_noesis_halo_reset(llama_noesis_halo_ctx * ctx);
 LLAMA_API void llama_noesis_halo_reset_turn_state(llama_noesis_halo_ctx * ctx);
 
-// Ingests `n_ev` newly evicted tokens into stage_r -> R -> M -> L & Tier-D (chunk-size invariant!).
-// k_ev / v_ev: [n_global_layers, n_kv_heads, n_ev, head_dim] FP32 row-major.
-// h_ev:        [n_ev, hidden_size] FP32 causal-centered semantic hidden (70% depth).
-// tok_ids:     [n_ev] int32 token IDs.
-// page_texts:  optional UTF-8 text snippet for these tokens (may be NULL for token-only mode).
+// Sets exact FP64 RoPE frequency base (matching CUDA/CPU FP64 RoPE at pos=500M..2B+).
+LLAMA_API void llama_noesis_halo_set_rope_freq_base(
+        llama_noesis_halo_ctx * ctx,
+        double freq_base);
+
+// Applies exact FP64 Cody-Waite 2*pi RoPE rotation by `delta_pos` in-place to `n_slots` key vectors [n_slots, head_dim].
+LLAMA_API void llama_noesis_halo_rotate_k_f32(
+        const llama_noesis_halo_ctx * ctx,
+        float * k,
+        int32_t n_slots,
+        int64_t delta_pos);
+
+// Ingests `n_ev` newly evicted tokens into stage_r -> R -> M -> L -> XL & Tier-D (chunk-size invariant!).
+// priority_hint: llama_noesis_priority_class (use LLAMA_NOESIS_PRIO_AUTO for automatic classification).
+LLAMA_API void llama_noesis_halo_ingest_evicted_ex(
+        llama_noesis_halo_ctx * ctx,
+        const float * k_ev,
+        const float * v_ev,
+        const float * h_ev,
+        const int32_t * tok_ids,
+        int32_t n_ev,
+        int64_t start_pos,
+        const char * utf8_text,
+        uint8_t priority_hint);
+
+// Backwards-compatible wrapper calling llama_noesis_halo_ingest_evicted_ex(..., LLAMA_NOESIS_PRIO_AUTO).
 LLAMA_API void llama_noesis_halo_ingest_evicted(
         llama_noesis_halo_ctx * ctx,
         const float * k_ev,
@@ -187,9 +237,23 @@ LLAMA_API void llama_noesis_halo_route_turn(
         bool commit_turn_state,
         llama_noesis_halo_route_result * out_res);
 
-// Gathers & dequantizes selected blocks for (layer_idx, head_idx) into caller buffers,
-// applying Span-Aware Contiguous-Run FP32 RoPE Rephasing when `t0 - pos > rephase_recall_beyond`.
-// Returns number of gathered slots (<= max_slots).
+// Epoch-aware KV gather: maps logical keys to physical GPU phase when `pos_epoch_offset > 0`
+// and updates `out_pos` to match rephased virtual positions for RoPE models.
+LLAMA_API int32_t llama_noesis_halo_gather_blocks_kv_epoch(
+        const llama_noesis_halo_ctx * ctx,
+        int32_t layer_idx,
+        int32_t head_idx,
+        const int32_t * block_ids,
+        int32_t n_blocks,
+        int64_t t0_logical,
+        int64_t pos_epoch_offset,
+        int32_t max_slots,
+        float * out_k,
+        float * out_v,
+        float * out_log_m,
+        int64_t * out_pos);
+
+// Backwards-compatible wrapper calling llama_noesis_halo_gather_blocks_kv_epoch(..., pos_epoch_offset=0, ...).
 LLAMA_API int32_t llama_noesis_halo_gather_blocks_kv(
         const llama_noesis_halo_ctx * ctx,
         int32_t layer_idx,

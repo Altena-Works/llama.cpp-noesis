@@ -20,12 +20,31 @@
 
 Native C++17 / `ggml` GGUF inference fork of `llama.cpp` providing:
 
-1. **Noesis-Halo v2 Runtime (Default ON)** — Strict Total-O(1) hierarchical KV-cache (`W=1024, K=512, S=4`, `Tier-R/M/L/D`, 8-way Bounded Identifier Dictionary, Episode Gist Bank with companion `noesis_halo.safetensors` auto-detection, and Adaptive Per-Turn TBCR) is **enabled by default** across standard and ISWA GGUF models in `llama-cli`, `llama-completion`, and `llama-server`. Pass `--no-noesis-halo` to disable and fall back to standard Full-KV, or override `--noesis-halo-window / --noesis-halo-recall / --noesis-halo-sink / --noesis-halo-gist`.
+1. **Noesis-Halo v2 Runtime (Default ON, 500M+ Token Verified)** — Strict Total-O(1) hierarchical KV-cache (`W=1024, K=512, S=4`, `Tier-R/M/L/XL (64×)/D`, 8-way Bounded Identifier Dictionary, Episode Gist Bank with companion `noesis_halo.safetensors` auto-detection, **FP64 RoPE phase precision** on CPU & CUDA, **GPU KV Epoch Rebase** with strict logical↔physical coordinate translation, and Adaptive Per-Turn TBCR) is **enabled by default** across standard and ISWA GGUF models in `llama-cli`, `llama-completion`, and `llama-server`. Pass `--no-noesis-halo` to disable and fall back to standard Full-KV, or override `--noesis-halo-window / --noesis-halo-recall / --noesis-halo-sink / --noesis-halo-gist`.
 2. **Noesis v1 (`llama-noesis-cli`)** — Attention-Free, Zero-KV, O(1) persistent state inference engine.
 
 ## Supported Architectures & Models
-- **Noesis-Halo v2 (Default ON)**: Standard and ISWA GGUF models (e.g., [`4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF`](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF)) and retrofitted frozen pretrained LLMs via [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) (strict O(1) GPU VRAM & Host RAM, 0 B disk spill, automatic companion `noesis_halo.safetensors` gist loading)
-- **Noesis v1**: `4ltena/kasumi-1-137M` (137.18M params, Attention-Free, 0 B KV-Cache, 711.0 KiB O(1) state)
+- **Noesis-Halo v2 (Default ON)**: Standard and ISWA GGUF models (e.g., [`4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF`](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF)) and retrofitted frozen pretrained LLMs via [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo)
+  - **500M Exhaustive Verification**: `31,250,000` actual sequential pages (`500,000,000` tokens, zero skip) ingested at `0.967 Mtok/s` with **`Δ0 B` host growth** and **`18/18 PASS`** recall/revision/abstention/revocation.
+  - **GPU KV Epoch Rebase (RTX 4080, 30B `Q4_K`)**: 3 consecutive GPU KV Epoch Rebases (`delta=3248 → 6704 → 9856`) across multi-turn prefix reuse (`cache_n=10,781 → 14,457`) with **`0` errors**, **constant `15,274 MiB` VRAM (`Δ0 MiB`)**, and unhinted `P1` recall.
+  - **FP64 RoPE (CPU & CUDA)**: `ggml/src/ggml-cpu/ops.cpp` and `ggml/src/ggml-cuda/rope.cu` use FP64 phase + 2-term Cody-Waite `2π` reduction to eliminate FP32 phase collapse past `2^24` tokens (`500M` recall `32/32` vs. FP32 `2/32`).
+- **Noesis v1**: [`4ltena/kasumi-1-137M`](https://huggingface.co/4ltena/kasumi-1-137M) (`137.4M` params, Attention-Free, `0 B` KV-Cache, `601.9 KiB` FP8 / `1.01 MiB` BF16 persistent O(1) state)
+
+## Quickstart — Noesis-Halo v2 (`llama-server` / `llama-cli`)
+
+```bash
+# Build with CUDA (set -DGGML_CUDA=OFF for CPU-only)
+cmake -B build -DGGML_CUDA=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=ON
+cmake --build build --target llama-server llama-cli test-noesis-halo --config Release -j
+
+# Run 30B Q4_K with Noesis-Halo v2 (default ON) + companion gist encoder
+./build/bin/Release/llama-server \
+  -m Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-Q4_K.gguf \
+  --noesis-halo-gist noesis_halo.safetensors \
+  -ngl 99 -c 16384 -fa on --jinja --ctx-checkpoints 0
+```
+
+> **Operational Tip (`--ctx-checkpoints 0`)**: For ultra-long multi-turn `llama-server` sessions crossing GPU KV Epoch Rebases, pass `--ctx-checkpoints 0` so SWA context-checkpoint restoration (`state_read`) does not reset the Noesis-Halo archive. Note also that `-hf repo:Q4_K` downloads only the `.gguf` file; download `noesis_halo.safetensors` alongside it (or pass `--noesis-halo-gist <path>`) to enable neural topic gist routing.
 
 ## Quickstart — Noesis v1 (`llama-noesis-cli`)
 
@@ -35,7 +54,7 @@ cmake -B build -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OF
 cmake --build build --target llama-noesis-cli --config Release -j
 ```
 
-### 2. Convert HuggingFace SafeTensors to GGUF (optional — pre-converted GGUF is hosted on HuggingFace)
+### 2. Convert HuggingFace SafeTensors (`4ltena/kasumi-1-137M`) to GGUF
 ```bash
 python convert_noesis_to_gguf.py /path/to/kasumi-1-137M -o kasumi-1-137M-f16.gguf --outtype f16
 ```

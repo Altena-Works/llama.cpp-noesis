@@ -151,6 +151,10 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // Noesis-Halo v2: external logical <-> internal physical GPU KV Epoch Rebase mapping
+    virtual int64_t halo_get_epoch_offset(llama_seq_id /*seq_id*/) const { return 0; }
+    virtual int32_t halo_get_sink_size() const { return 0; }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //

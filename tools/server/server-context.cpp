@@ -1,3 +1,4 @@
+#include "llama-noesis-halo.h"
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -324,6 +325,7 @@ struct server_slot {
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
+    bool    noesis_halo = false; // Noesis-Halo O(1) unbounded streaming enabled
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
 
@@ -616,7 +618,7 @@ struct server_slot {
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        int n_draft_max = noesis_halo ? 16 : (n_ctx - prompt.n_tokens() - 2);
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -1573,7 +1575,8 @@ private:
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
-            slot.n_ctx   = n_ctx_slot();
+            slot.n_ctx       = n_ctx_slot();
+            slot.noesis_halo = llama_noesis_halo_context_is_enabled(ctx_tgt);
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2193,7 +2196,7 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && !slot.noesis_halo && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -3789,7 +3792,7 @@ private:
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
             }
-            if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+            if (slot.state == SLOT_STATE_GENERATING && !slot.noesis_halo && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
                 if (!params_base.ctx_shift) {
                     // this check is redundant (for good)
                     // we should never get here, because generation should already stopped in process_token()
@@ -4091,7 +4094,7 @@ private:
                                 return;
                             }
 
-                            if (slot.task->n_tokens() > slot.n_ctx) {
+                            if (!slot.noesis_halo && slot.task->n_tokens() > slot.n_ctx) {
                                 send_error(
                                     slot,
                                     string_format(
@@ -4102,7 +4105,7 @@ private:
                                 return;
                             }
                         } else {
-                            if (slot.task->n_tokens() >= slot.n_ctx) {
+                            if (!slot.noesis_halo && slot.task->n_tokens() >= slot.n_ctx) {
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size (%d "
                                                          "tokens), try increasing it",

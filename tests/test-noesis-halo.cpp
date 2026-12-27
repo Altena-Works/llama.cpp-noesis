@@ -526,6 +526,193 @@ static bool test_v24_nl_abstention_and_all_tier_revision() {
     return true;
 }
 
+static bool test_v25_fp64_rope_and_epoch_gather() {
+    llama_noesis_halo_config cfg = llama_noesis_halo_default_config();
+    cfg.n_recent_blocks = 8;
+    cfg.n_mid_blocks = 8;
+    cfg.n_long_blocks = 8;
+    cfg.n_xl_blocks = 8;
+    cfg.n_dict_blocks = 8;
+    cfg.dict_max_keys = 512;
+
+    const int32_t n_lg = 2, hkv = 2, dh = 64, hidden = 32;
+    std::vector<float> inv_freq(dh / 2, 0.0f);
+    llama_noesis_halo_ctx * ctx = llama_noesis_halo_init(&cfg, n_lg, hkv, dh, hidden, inv_freq.data(), dh);
+    assert(ctx != nullptr);
+    llama_noesis_halo_set_rope_freq_base(ctx, 1000000.0);
+
+    // 1. Exact FP64 Cody-Waite round-trip at pos=500M and pos=2.5B (beyond int32_max!)
+    std::vector<float> k_orig(dh), k_work(dh);
+    for (int32_t d = 0; d < dh; ++d) k_orig[d] = det_val(123, d, 7);
+    const int64_t test_deltas[2] = { 500000000LL, 2500000000LL };
+    for (int64_t dp : test_deltas) {
+        k_work = k_orig;
+        llama_noesis_halo_rotate_k_f32(ctx, k_work.data(), 1, dp);
+        llama_noesis_halo_rotate_k_f32(ctx, k_work.data(), 1, -dp);
+        float max_err = 0.0f;
+        for (int32_t d = 0; d < dh; ++d) {
+            assert(std::isfinite(k_work[d]));
+            max_err = std::max(max_err, std::fabs(k_work[d] - k_orig[d]));
+        }
+        assert(max_err < 1e-4f);
+    }
+
+    // 2. Epoch-aware KV gather at logical 500M+ with pos_epoch_offset = 500,000,000
+    std::vector<float> k_ev, v_ev, h_ev;
+    std::vector<int32_t> tids;
+    fill_step(n_lg, hkv, dh, hidden, 100, 16, k_ev, v_ev, h_ev, tids, 33);
+    llama_noesis_halo_ingest_evicted_ex(
+        ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, 100,
+        "Important: Always pin Token-Alpha-999 across all epochs.", LLAMA_NOESIS_PRIO_P0_USER);
+
+    int32_t blk_id = 0;
+    std::vector<float> ok(16 * dh), ov(16 * dh), olm(16);
+    std::vector<int64_t> opos(16);
+    const int64_t epoch_off = 500000000LL;
+    const int64_t t0_log    = 500004096LL;
+    int32_t ng = llama_noesis_halo_gather_blocks_kv_epoch(
+        ctx, 0, 0, &blk_id, 1, t0_log, epoch_off, 16,
+        ok.data(), ov.data(), olm.data(), opos.data());
+    assert(ng == 16);
+    for (int32_t i = 0; i < ng; ++i) {
+        assert(opos[i] >= cfg.sink_size && opos[i] < (t0_log - epoch_off));
+        for (int32_t d = 0; d < dh; ++d) assert(std::isfinite(ok[i * dh + d]));
+    }
+    std::printf("[PASS] v25_fp64_rope_and_epoch_gather (500M & 2.5B round-trip < 1e-4, epoch gather OK)\n");
+    llama_noesis_halo_free(ctx);
+    return true;
+}
+
+static bool test_v25_unbounded_500m_priority_decay_and_wtinylfu() {
+    llama_noesis_halo_config cfg = llama_noesis_halo_default_config();
+    cfg.n_recent_blocks = 16;
+    cfg.n_mid_blocks = 16;
+    cfg.n_long_blocks = 16;
+    cfg.n_xl_blocks = 32;
+    cfg.n_dict_blocks = 32; // 16 P0 + 16 P1
+    cfg.dict_max_keys = 1024;
+    cfg.n_episodes = 32;
+    cfg.idf_window_pages = 2048;
+    cfg.dk_reset_pages = 1024;
+    cfg.ema_warmup_tokens = 4096;
+
+    const int32_t n_lg = 1, hkv = 1, dh = 16, hidden = 16;
+    llama_noesis_halo_ctx * ctx = llama_noesis_halo_init(&cfg, n_lg, hkv, dh, hidden, nullptr, 0);
+    assert(ctx != nullptr);
+    const size_t init_bytes = llama_noesis_halo_get_metrics(ctx).host_bytes;
+
+    std::vector<float> k_ev, v_ev, h_ev;
+    std::vector<int32_t> tids;
+
+    // 1. Page 0 & 1: P0 User Directives (Japanese + English)
+    fill_step(n_lg, hkv, dh, hidden, 0, 16, k_ev, v_ev, h_ev, tids, 1001);
+    llama_noesis_halo_ingest_evicted_ex(
+        ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, 0,
+        "Important: Always enforce timeout 30s on BillingGateway-X9 and never retry blindly.",
+        LLAMA_NOESIS_PRIO_AUTO);
+
+    fill_step(n_lg, hkv, dh, hidden, 16, 16, k_ev, v_ev, h_ev, tids, 1002);
+    llama_noesis_halo_ingest_evicted_ex(
+        ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, 16,
+        "\xE9\x87\x8D\xE8\xA6\x81: ProductionCluster-JP \xE3\x81\xAE\xE3\x83\xAB\xE3\x83\xBC\xE3\x83\xAB\xE3\x81\xA8\xE3\x81\x97\xE3\x81\xA6\xE3\x83\x87\xE3\x82\xA3\xE3\x82\xB9\xE3\x82\xAF\xE9\x80\x80\xE9\x81\xBF\xE3\x81\xAF\xE7\xA6\x81\xE6\xAD\xA2\xE3\x80\x82",
+        LLAMA_NOESIS_PRIO_AUTO);
+
+    // 2. Pages 2..7: P1 Recurring Domain Terminology (appears multiple times + definition)
+    for (int r = 0; r < 4; ++r) {
+        int64_t p = 32 + r * 16;
+        fill_step(n_lg, hkv, dh, hidden, p, 16, k_ev, v_ev, h_ev, tids, 1003);
+        llama_noesis_halo_ingest_evicted_ex(
+            ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, p,
+            "Definition: NoesisHaloGrid refers to our phase-aligned 64x quantized memory lattice.",
+            LLAMA_NOESIS_PRIO_AUTO);
+    }
+
+    // 3. Stream 8,000 pages (~128K physical ingested tokens, spanning logical horizon -> 500M tokens!)
+    //    Mix of: P3 casual chatter (EN+JA), thousands of 1-off random typo words, and P2 normal filler.
+    //    Also shift hidden mean by +4.0 mid-stream to verify stationary EMA adaptation (no fossilization).
+    char buf[192];
+    const int32_t total_pages = 8000;
+    for (int32_t pg = 6; pg < total_pages; ++pg) {
+        // Logical positions scale up to 500,000,000+ to test int64 spans & far-field ACT-R decay
+        int64_t log_pos = (pg < 4000)
+            ? (static_cast<int64_t>(pg) * 16LL)
+            : (500000000LL + static_cast<int64_t>(pg - 4000) * 16LL);
+        fill_step(n_lg, hkv, dh, hidden, log_pos, 16, k_ev, v_ev, h_ev, tids, 2000 + (pg % 23));
+        if (pg >= 4000) {
+            for (float & hv : h_ev) hv += 4.0f; // distribution shift at 500M!
+        }
+        if (pg % 3 == 0) {
+            std::snprintf(buf, sizeof(buf), "haha okay sounds good thanks! nice weather for coffee today");
+        } else if (pg % 3 == 1) {
+            std::snprintf(buf, sizeof(buf), "\xE4\xBA\x86\xE8\xA7\xA3\xE3\x80\x81\xE3\x81\x82\xE3\x82\x8A\xE3\x81\x8C\xE3\x81\xA8\xE3\x81\x86\xEF\xBC\x81\xE4\xBB\x8A\xE6\x97\xA5\xE3\x81\xAE\xE5\xA4\xA9\xE6\xB0\x97\xE3\x81\x84\xE3\x81\x84\xE3\x81\xAD");
+        } else {
+            // One-off random low-frequency noise words (each appears ONLY ONCE!)
+            std::snprintf(buf, sizeof(buf), "ordinary draft note with transient oneoffword_%d and ephemeral_%d", pg, pg * 7);
+        }
+        llama_noesis_halo_ingest_evicted_ex(
+            ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, log_pos, buf, LLAMA_NOESIS_PRIO_AUTO);
+    }
+
+    assert(llama_noesis_halo_verify_invariants(ctx));
+    llama_noesis_halo_metrics m = llama_noesis_halo_get_metrics(ctx);
+    assert(m.host_bytes == init_bytes); // STRICT 0 B host growth!
+    assert(m.xl_cnt > 0);               // Tier-XL (64x) actively populated!
+    assert(m.d_p0_cnt >= 2);            // P0 directives preserved in dedicated D_P0 partition!
+    assert(m.d_p1_cnt > 0);             // P1 terminology preserved in D_P1 partition!
+    assert(m.p0_pages_total >= 2);
+    assert(m.p1_pages_total >= 4);
+    assert(m.p3_pages_total >= 5000);   // Casual chatter accurately classified & pruned!
+
+    // 4. Recall P0 English User Directive at T = 500,100,000
+    std::vector<float> q_h(hidden);
+    for (int32_t d = 0; d < hidden; ++d) q_h[d] = det_val(1001, d, 99);
+    std::vector<int32_t> qt = {1000, 1001};
+    llama_noesis_halo_route_result r_p0_en{};
+    llama_noesis_halo_route_turn(
+        ctx, qt.data(), 2, 500100000LL,
+        "What is the timeout rule for BillingGateway-X9?",
+        q_h.data(), nullptr, false, &r_p0_en);
+    assert(!r_p0_en.abstained);
+    assert(r_p0_en.n_blocks > 0);
+    assert(r_p0_en.tiers[0] == LLAMA_NOESIS_TIER_D);
+
+    // 5. Recall P0 Japanese User Directive at T = 500,100,000
+    for (int32_t d = 0; d < hidden; ++d) q_h[d] = det_val(1002, d, 99);
+    llama_noesis_halo_route_result r_p0_ja{};
+    llama_noesis_halo_route_turn(
+        ctx, qt.data(), 2, 500100000LL,
+        "ProductionCluster-JP \xE3\x81\xAE\xE7\xA6\x81\xE6\xAD\xA2\xE3\x83\xAB\xE3\x83\xBC\xE3\x83\xAB\xE3\x81\xAF?",
+        q_h.data(), nullptr, false, &r_p0_ja);
+    assert(!r_p0_ja.abstained);
+    assert(r_p0_ja.n_blocks > 0);
+    assert(r_p0_ja.tiers[0] == LLAMA_NOESIS_TIER_D);
+
+    // 6. Recall P1 Recurring Terminology at T = 500,100,000
+    for (int32_t d = 0; d < hidden; ++d) q_h[d] = det_val(1003, d, 99);
+    llama_noesis_halo_route_result r_p1{};
+    llama_noesis_halo_route_turn(
+        ctx, qt.data(), 2, 500100000LL,
+        "What does NoesisHaloGrid refer to?",
+        q_h.data(), nullptr, false, &r_p1);
+    assert(!r_p1.abstained);
+    assert(r_p1.n_blocks > 0);
+
+    // 7. Route latency at 500M horizon MUST stay O(1) (< 10 ms)
+    auto m_end = llama_noesis_halo_get_metrics(ctx);
+    assert(m_end.last_route_ms < 10.0);
+    assert(m_end.host_bytes == init_bytes);
+
+    std::printf(
+        "[PASS] v25_unbounded_500m_priority_decay_and_wtinylfu "
+        "(host_growth=0 B, R=%d M=%d L=%d XL=%d D=%d[P0=%d,P1=%d], P0=%lld P1=%lld P3=%lld, route=%.3f ms)\n",
+        m_end.r_cnt, m_end.m_cnt, m_end.l_cnt, m_end.xl_cnt, m_end.d_cnt,
+        m_end.d_p0_cnt, m_end.d_p1_cnt,
+        (long long)m_end.p0_pages_total, (long long)m_end.p1_pages_total, (long long)m_end.p3_pages_total,
+        m_end.last_route_ms);
+    llama_noesis_halo_free(ctx);
+    return true;
+}
+
 int main() {
     test_chunk_invariance();
     test_o1_memory_and_adaptive_tbcr();
@@ -533,6 +720,8 @@ int main() {
     test_neural_gist_safetensors_loader();
     test_v24_circular_resultant_and_sys_prefix();
     test_v24_nl_abstention_and_all_tier_revision();
-    std::printf("ALL NOESIS-HALO V2.4 NATIVE C++17 INVARIANTS PASSED\n");
+    test_v25_fp64_rope_and_epoch_gather();
+    test_v25_unbounded_500m_priority_decay_and_wtinylfu();
+    std::printf("ALL NOESIS-HALO V2.5 NATIVE C++17 INVARIANTS PASSED\n");
     return 0;
 }

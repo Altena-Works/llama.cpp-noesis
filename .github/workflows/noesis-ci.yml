@@ -21,12 +21,16 @@ jobs:
         run: >
           cmake -B build
           -DGGML_CUDA=OFF
-          -DLLAMA_BUILD_TESTS=OFF
+          -DLLAMA_OPENSSL=OFF
+          -DLLAMA_BUILD_TESTS=ON
           -DLLAMA_BUILD_EXAMPLES=OFF
-          -DLLAMA_BUILD_SERVER=OFF
+          -DLLAMA_BUILD_SERVER=ON
 
-      - name: Build llama-noesis-cli
-        run: cmake --build build --target llama-noesis-cli --config Release -j 4
+      - name: Build llama-noesis-cli, test-noesis-halo, llama-cli & llama-server
+        run: cmake --build build --target llama-noesis-cli test-noesis-halo llama-cli llama-server --config Release -j 4
+
+      - name: Run Noesis-Halo v2 C++17 unit tests
+        run: ctest --test-dir build -C Release -R test-noesis-halo --output-on-failure
 
       - name: Verify CLI binary & GGUF converter syntax
         shell: bash

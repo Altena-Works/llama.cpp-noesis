@@ -78,6 +78,13 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    int64_t halo_get_epoch_offset(llama_seq_id seq_id) const override {
+        return kv_base ? kv_base->halo_get_epoch_offset(seq_id) : 0;
+    }
+    int32_t halo_get_sink_size() const override {
+        return kv_base ? kv_base->halo_get_sink_size() : 0;
+    }
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load

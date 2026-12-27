@@ -208,12 +208,18 @@ static float identifier_specificity(const std::string & w) {
     if (is_month_word(wl) || is_weekday_word(wl) || is_year_word(wl)) return 0.55f;
     if (is_number_unit_token(w)) return 0.25f;
     if (is_digit_leading_hyphen_alpha(w)) return 0.30f;
-    bool has_digit = false, has_alpha = false, all_upper = true, has_hyphen = false;
+    bool has_digit = false, has_alpha = false, all_upper = true, has_hyphen = false, has_camel = false;
+    bool seen_lower = false;
     for (unsigned char c : w) {
         if (std::isdigit(c)) has_digit = true;
         if (std::isalpha(c)) {
             has_alpha = true;
-            if (!std::isupper(c)) all_upper = false;
+            if (std::isupper(c)) {
+                if (seen_lower) has_camel = true;
+            } else {
+                all_upper = false;
+                seen_lower = true;
+            }
         }
         if (c == '-') has_hyphen = true;
     }
@@ -246,6 +252,7 @@ static float identifier_specificity(const std::string & w) {
         if (w.size() <= 3 || is_version_tag(w)) return 0.70f;
         return 1.25f;
     }
+    if (has_camel && w.size() >= 5) return 1.30f;
     if (has_alpha && all_upper && w.size() >= 3) return 1.15f;
     if (is_pure_digits(w)) return w.size() >= 4 ? 0.40f : 0.15f;
     if (w.size() >= 4) return 1.00f;
@@ -289,15 +296,20 @@ static std::vector<IdentEntry> extract_identifiers(const std::string & text, boo
         for (size_t wi = 0; wi < words.size(); ++wi) {
             const std::string & w = words[wi];
             if (is_stop_cap(w)) continue;
-            bool has_digit = false, has_alpha = false, has_upper = false;
+            bool has_digit = false, has_alpha = false, has_upper = false, has_camel = false, seen_lower = false;
             for (unsigned char c : w) {
                 if (std::isdigit(c)) has_digit = true;
                 if (std::isalpha(c)) {
                     has_alpha = true;
-                    if (std::isupper(c)) has_upper = true;
+                    if (std::isupper(c)) {
+                        has_upper = true;
+                        if (seen_lower) has_camel = true;
+                    } else {
+                        seen_lower = true;
+                    }
                 }
             }
-            bool has_code = (has_digit && has_alpha) || (wi > 0 && w.find('-') != std::string::npos && has_upper);
+            bool has_code = (has_digit && has_alpha) || (has_camel && w.size() >= 5) || (wi > 0 && w.find('-') != std::string::npos && has_upper);
             bool has_long_num = is_pure_digits(w) && w.size() >= 4;
             bool is_mid_cap = (wi > 0) && w.size() >= 2 && std::isupper(static_cast<unsigned char>(w[0]));
             if (is_mid_cap || has_code || has_long_num) {
@@ -385,6 +397,108 @@ static bool has_revision_marker(const std::string & text) {
         if (tl.find(m) != std::string::npos) return true;
     }
     if (text.find("\xE5\x88\x87\xE3\x82\x8A\xE6\x9B\xBF\xE3\x81\x88") != std::string::npos) return true; // UTF-8 "切り替え"
+    return false;
+}
+
+static bool has_user_directive_marker(const std::string & text) {
+    if (text.empty()) return false;
+    std::string tl = to_lower_ascii(text);
+    static const char * kEnDir[] = {
+        "important:", "must ", "never ", "always ", "do not ", "don't ",
+        "rule:", "constraint:", "note:", "remember:", "key point", "correction:",
+        "requirement:", "strictly ", "critical:", "warning:", "policy:",
+        "specification:", "pinned:", "fix:", "actually,", "wrong,"
+    };
+    for (const char * m : kEnDir) {
+        if (tl.find(m) != std::string::npos) return true;
+    }
+    static const char * kJaDir[] = {
+        "\xE9\x87\x8D\xE8\xA6\x81",             // 重要
+        "\xE5\xBF\x85\xE9\xA0\x88",             // 必須
+        "\xE7\xA6\x81\xE6\xAD\xA2",             // 禁止
+        "\xE7\xB5\xB6\xE5\xAF\xBE",             // 絶対
+        "\xE3\x83\xAB\xE3\x83\xBC\xE3\x83\xAB", // ルール
+        "\xE5\x88\xB6\xE7\xB4\x84",             // 制約
+        "\xE5\x8E\xB3\xE5\xAE\x88",             // 厳守
+        "\xE6\xB3\xA8\xE6\x84\x8F",             // 注意
+        "\xE6\x8C\x87\xE6\x91\x98",             // 指摘
+        "\xE8\xA8\x82\xE6\xAD\xA3",             // 訂正
+        "\xE4\xBF\xAE\xE6\xAD\xA3",             // 修正
+        "\xE8\xA6\x9A\xE3\x81\x88\xE3\x81\xA6", // 覚えて
+        "\xE8\xA8\x98\xE6\x86\xB6",             // 記憶
+        "\xE3\x83\x9D\xE3\x82\xA4\xE3\x83\xB3\xE3\x83\x88", // ポイント
+        "\xE6\x96\xB9\xE9\x87\x9D",             // 方針
+        "\xE4\xBB\x95\xE6\xA7\x98",             // 仕様
+        "\xE5\x89\x8D\xE6\x8F\x90",             // 前提
+        "\xE3\x83\x80\xE3\x83\xA1",             // ダメ
+        "\xE3\x81\x97\xE3\x81\xAA\xE3\x81\x84\xE3\x81\xA7", // しないで
+        "\xE3\x81\xA7\xE3\x81\xAF\xE3\x81\xAA\xE3\x81\x84", // ではない
+        "\xE3\x81\xA7\xE3\x81\xAF\xE3\x81\xAA\xE3\x81\x8F", // ではなく
+        "\xE9\x81\x95\xE3\x81\x86"              // 違う
+    };
+    for (const char * m : kJaDir) {
+        if (text.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
+
+static bool has_definition_marker(const std::string & text) {
+    if (text.empty()) return false;
+    std::string tl = to_lower_ascii(text);
+    static const char * kEnDef[] = {
+        "defined as", "refers to", "means ", "stands for", "terminology",
+        "glossary", "definition:", "is called ", "aka "
+    };
+    for (const char * m : kEnDef) {
+        if (tl.find(m) != std::string::npos) return true;
+    }
+    static const char * kJaDef[] = {
+        "\xE3\x81\xA8\xE3\x81\xAF",             // とは
+        "\xE5\xAE\x9A\xE7\xBE\xA9",             // 定義
+        "\xE7\x94\xA8\xE8\xAA\x9E",             // 用語
+        "\xE7\x95\xA5\xE7\xA7\xB0",             // 略称
+        "\xE3\x82\x92\xE6\x8C\x87\xE3\x81\x99", // を指す
+        "\xE3\x81\xAE\xE6\x84\x8F\xE5\x91\xB3"  // の意味
+    };
+    for (const char * m : kJaDef) {
+        if (text.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
+
+static bool has_casual_chatter_marker(const std::string & text) {
+    if (text.empty()) return false;
+    std::string tl = to_lower_ascii(text);
+    static const char * kEnCas[] = {
+        "haha", "lol", "lmao", "thank you", "thanks", "got it", "sounds good",
+        "good morning", "good evening", "goodbye", "see you", "chitchat",
+        "how are you", "sure thing", "no problem", "weather", "lunch", "coffee",
+        "alright", "okay ", "ok!", "ok.", "hey ", "hello ", "bye!", "bye.",
+        "yep", "yeah", "yup", "cool!", "nice!"
+    };
+    for (const char * m : kEnCas) {
+        if (tl.find(m) != std::string::npos) return true;
+    }
+    static const char * kJaCas[] = {
+        "\xE4\xBA\x86\xE8\xA7\xA3",                         // 了解
+        "\xE3\x81\x82\xE3\x82\x8A\xE3\x81\x8C\xE3\x81\xA8\xE3\x81\x86", // ありがとう
+        "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF", // こんにちは
+        "\xE3\x81\x8A\xE3\x81\xAF\xE3\x82\x88\xE3\x81\x86", // おはよう
+        "\xE3\x81\x8A\xE7\x96\xB2\xE3\x82\x8C",             // お疲れ
+        "\xE3\x81\xAA\xE3\x82\x8B\xE3\x81\xBB\xE3\x81\xA9", // なるほど
+        "\xE9\x9B\x91\xE8\xAB\x87",                         // 雑談
+        "\xE3\x81\x9D\xE3\x81\x86\xE3\x81\xA7\xE3\x81\x99\xE3\x81\xAD", // そうですね
+        "\xE3\x82\x8F\xE3\x81\x8B\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F", // わかりました
+        "\xE3\x82\x88\xE3\x82\x8D\xE3\x81\x97\xE3\x81\x8F", // よろしく
+        "\xE5\xA4\xA9\xE6\xB0\x97",                         // 天気
+        "\xE3\x81\x8A\xE6\x98\xBC",                         // お昼
+        "\xE7\x9C\xA0\xE3\x81\x84",                         // 眠い
+        "\xE3\x81\xB8\xE3\x81\x88",                         // へえ
+        "\xE3\x81\xB5\xE3\x83\xBC\xE3\x82\x93"              // ふーん
+    };
+    for (const char * m : kJaCas) {
+        if (text.find(m) != std::string::npos) return true;
+    }
     return false;
 }
 
@@ -487,44 +601,144 @@ static void robust_z_scores(const float * vals, int32_t n, float * out) {
     for (int32_t i = 0; i < n; ++i) out[i] = (vals[i] - med) * inv;
 }
 
-static void rotate_key_fp32(float * k, int32_t dh, int32_t rdim, const float * inv_freq, float delta_pos, bool interleaved) {
-    if (!inv_freq || rdim <= 0 || std::fabs(delta_pos) < 1e-6f) return;
-    int32_t half = rdim / 2;
+// Exact FP64 + 2-term Cody-Waite 2*pi RoPE rotation (matches CUDA/CPU FP64 RoPE up to pos=2B+)
+static void rotate_key_fp64(float * k, int32_t dh, int32_t rdim, const double * inv_freq_f64, int64_t delta_pos, bool interleaved) {
+    if (!inv_freq_f64 || rdim <= 0 || delta_pos == 0) return;
+    constexpr double INV_TWO_PI = 0.15915494309189533577;
+    constexpr double TWO_PI_HI  = 6.28318530717958623200;
+    constexpr double TWO_PI_LO  = 2.449293598294706414e-16;
+    const int32_t half = rdim / 2;
+    const double dpos = static_cast<double>(delta_pos);
     if (interleaved) {
         for (int32_t j = 0; j < half; ++j) {
-            float ang = delta_pos * inv_freq[j];
-            float cs = std::cos(ang);
-            float sn = std::sin(ang);
-            float k0 = k[2 * j];
-            float k1 = k[2 * j + 1];
-            k[2 * j]     = k0 * cs - k1 * sn;
-            k[2 * j + 1] = k1 * cs + k0 * sn;
+            double theta = dpos * inv_freq_f64[j];
+            double kw = std::rint(theta * INV_TWO_PI);
+            double tr = std::fma(-kw, TWO_PI_HI, theta) - kw * TWO_PI_LO;
+            double cs = std::cos(tr);
+            double sn = std::sin(tr);
+            double k0 = static_cast<double>(k[2 * j]);
+            double k1 = static_cast<double>(k[2 * j + 1]);
+            k[2 * j]     = static_cast<float>(k0 * cs - k1 * sn);
+            k[2 * j + 1] = static_cast<float>(k1 * cs + k0 * sn);
         }
     } else {
         for (int32_t j = 0; j < half; ++j) {
-            float ang = delta_pos * inv_freq[j];
-            float cs = std::cos(ang);
-            float sn = std::sin(ang);
-            float k0 = k[j];
-            float k1 = k[j + half];
-            k[j]        = k0 * cs - k1 * sn;
-            k[j + half] = k1 * cs + k0 * sn;
+            double theta = dpos * inv_freq_f64[j];
+            double kw = std::rint(theta * INV_TWO_PI);
+            double tr = std::fma(-kw, TWO_PI_HI, theta) - kw * TWO_PI_LO;
+            double cs = std::cos(tr);
+            double sn = std::sin(tr);
+            double k0 = static_cast<double>(k[j]);
+            double k1 = static_cast<double>(k[j + half]);
+            k[j]        = static_cast<float>(k0 * cs - k1 * sn);
+            k[j + half] = static_cast<float>(k1 * cs + k0 * sn);
         }
     }
     (void)dh;
 }
+
+// Strict O(1) Fixed 68 KiB W-TinyLFU Doorkeeper (32K-bit Bloom) + 4x16K Count-Min Sketch
+struct TinyLFUSketch {
+    static constexpr uint32_t kDkWords = 512;   // 32,768 bits = 4 KiB
+    static constexpr uint32_t kCmsRows = 4;
+    static constexpr uint32_t kCmsCols = 16384; // 64 KiB
+    static constexpr uint32_t kCmsMask = kCmsCols - 1U;
+    static constexpr uint32_t kDkMask  = (kDkWords * 64U) - 1U;
+
+    std::vector<uint64_t> dk_bits;
+    std::vector<uint8_t>  cms;
+
+    void init() {
+        dk_bits.assign(kDkWords, 0ULL);
+        cms.assign(static_cast<size_t>(kCmsRows) * kCmsCols, static_cast<uint8_t>(0));
+    }
+
+    void reset() {
+        std::fill(dk_bits.begin(), dk_bits.end(), 0ULL);
+        std::fill(cms.begin(), cms.end(), static_cast<uint8_t>(0));
+    }
+
+    void reset_doorkeeper() {
+        std::fill(dk_bits.begin(), dk_bits.end(), 0ULL);
+    }
+
+    void halve_cms() {
+        for (uint8_t & c : cms) c = static_cast<uint8_t>(c >> 1);
+    }
+
+    size_t host_bytes() const {
+        return dk_bits.capacity() * sizeof(uint64_t) + cms.capacity() * sizeof(uint8_t);
+    }
+
+    static inline uint32_t cms_col(uint64_t kh, uint32_t row) {
+        uint64_t h = splitmix64_finalize(kh ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(row + 1U)));
+        return static_cast<uint32_t>(h) & kCmsMask;
+    }
+
+    bool dk_test(uint64_t kh) const {
+        uint32_t b1 = static_cast<uint32_t>(kh) & kDkMask;
+        uint32_t b2 = static_cast<uint32_t>(kh >> 32) & kDkMask;
+        return ((dk_bits[b1 >> 6] >> (b1 & 63U)) & 1ULL) != 0ULL &&
+               ((dk_bits[b2 >> 6] >> (b2 & 63U)) & 1ULL) != 0ULL;
+    }
+
+    uint32_t estimate(uint64_t kh) const {
+        if (kh == 0ULL || cms.empty()) return 0U;
+        uint8_t mn = 255U;
+        for (uint32_t r = 0; r < kCmsRows; ++r) {
+            uint8_t v = cms[static_cast<size_t>(r) * kCmsCols + cms_col(kh, r)];
+            if (v < mn) mn = v;
+        }
+        if (mn > 0U) return static_cast<uint32_t>(mn) + 1U;
+        return dk_test(kh) ? 1U : 0U;
+    }
+
+    // Returns true if key passed Doorkeeper (seen >= 2 times), false if first-time probation.
+    bool touch(uint64_t kh, uint32_t & out_est) {
+        if (kh == 0ULL || cms.empty()) { out_est = 0U; return false; }
+        uint32_t b1 = static_cast<uint32_t>(kh) & kDkMask;
+        uint32_t b2 = static_cast<uint32_t>(kh >> 32) & kDkMask;
+        uint64_t m1 = 1ULL << (b1 & 63U);
+        uint64_t m2 = 1ULL << (b2 & 63U);
+        bool in_dk = ((dk_bits[b1 >> 6] & m1) != 0ULL) && ((dk_bits[b2 >> 6] & m2) != 0ULL);
+        dk_bits[b1 >> 6] |= m1;
+        dk_bits[b2 >> 6] |= m2;
+        uint8_t mn = 255U;
+        for (uint32_t r = 0; r < kCmsRows; ++r) {
+            uint8_t v = cms[static_cast<size_t>(r) * kCmsCols + cms_col(kh, r)];
+            if (v < mn) mn = v;
+        }
+        if (in_dk || mn > 0U) {
+            uint8_t new_mn = 255U;
+            for (uint32_t r = 0; r < kCmsRows; ++r) {
+                uint8_t & cell = cms[static_cast<size_t>(r) * kCmsCols + cms_col(kh, r)];
+                if (cell < 255U) cell++;
+                if (cell < new_mn) new_mn = cell;
+            }
+            out_est = static_cast<uint32_t>(new_mn) + 1U;
+            return true;
+        }
+        out_est = 1U;
+        return false;
+    }
+};
 
 // 8-Way Set-Associative Fixed-Capacity Bounded Identifier Dictionary (ZERO dynamic growth!)
 struct BoundedDict {
     static constexpr int32_t kWays = 8;
     int32_t n_sets = 2048;
     int32_t m_post = 8;
-    int64_t total_pages_seen = 0;
+    double  n_eff_pages = 0.0;
+    int64_t now_page = 0;
+    float   decay_tau_pages = 256.0f;
+    bool    enable_priority_decay = true;
 
     std::vector<uint64_t> key_hash;  // [n_sets * 8]
     std::vector<uint32_t> key_df;    // [n_sets * 8]
     std::vector<float>    key_spec;  // [n_sets * 8]
     std::vector<float>    key_prio;  // [n_sets * 8]
+    std::vector<uint8_t>  key_pcls;  // [n_sets * 8] best priority class (0=P0,1=P1,2=P2,3=P3)
+    std::vector<int64_t>  key_lpage; // [n_sets * 8] last page seen
     std::vector<int32_t>  post_blk;  // [n_sets * 8 * m_post]
     std::vector<uint32_t> post_gen;  // [n_sets * 8 * m_post]
     std::vector<uint8_t>  post_tf;   // [n_sets * 8 * m_post]
@@ -544,13 +758,16 @@ struct BoundedDict {
         key_df.assign(n_entries, 0U);
         key_spec.assign(n_entries, 0.0f);
         key_prio.assign(n_entries, 0.0f);
+        key_pcls.assign(n_entries, static_cast<uint8_t>(LLAMA_NOESIS_PRIO_P2_NORMAL));
+        key_lpage.assign(n_entries, 0);
         post_blk.assign(n_entries * m_post, -1);
         post_gen.assign(n_entries * m_post, 0U);
         post_tf.assign(n_entries * m_post, 0U);
         post_st.assign(n_entries * m_post, 0U);
         tier_d_ents.assign(static_cast<size_t>(n_d) * kMaxTierDMeta, 0ULL);
         tier_d_spec.assign(static_cast<size_t>(n_d), 0.0f);
-        total_pages_seen = 0;
+        n_eff_pages = 0.0;
+        now_page = 0;
     }
 
     void reset() {
@@ -558,13 +775,24 @@ struct BoundedDict {
         std::fill(key_df.begin(), key_df.end(), 0U);
         std::fill(key_spec.begin(), key_spec.end(), 0.0f);
         std::fill(key_prio.begin(), key_prio.end(), 0.0f);
+        std::fill(key_pcls.begin(), key_pcls.end(), static_cast<uint8_t>(LLAMA_NOESIS_PRIO_P2_NORMAL));
+        std::fill(key_lpage.begin(), key_lpage.end(), 0);
         std::fill(post_blk.begin(), post_blk.end(), -1);
         std::fill(post_gen.begin(), post_gen.end(), 0U);
         std::fill(post_tf.begin(), post_tf.end(), static_cast<uint8_t>(0));
         std::fill(post_st.begin(), post_st.end(), static_cast<uint8_t>(0));
         std::fill(tier_d_ents.begin(), tier_d_ents.end(), 0ULL);
         std::fill(tier_d_spec.begin(), tier_d_spec.end(), 0.0f);
-        total_pages_seen = 0;
+        n_eff_pages = 0.0;
+        now_page = 0;
+    }
+
+    void halve_df() {
+        for (size_t i = 0; i < key_df.size(); ++i) {
+            if (key_hash[i] != 0ULL) {
+                key_df[i] = std::max<uint32_t>(1U, key_df[i] >> 1);
+            }
+        }
     }
 
     size_t host_bytes() const {
@@ -572,6 +800,8 @@ struct BoundedDict {
              + key_df.capacity() * sizeof(uint32_t)
              + key_spec.capacity() * sizeof(float)
              + key_prio.capacity() * sizeof(float)
+             + key_pcls.capacity() * sizeof(uint8_t)
+             + key_lpage.capacity() * sizeof(int64_t)
              + post_blk.capacity() * sizeof(int32_t)
              + post_gen.capacity() * sizeof(uint32_t)
              + post_tf.capacity() * sizeof(uint8_t)
@@ -597,13 +827,37 @@ struct BoundedDict {
             uint8_t tf,
             float spec,
             uint8_t state,
-            bool inc_df) {
+            bool inc_df,
+            uint8_t prio_cls = LLAMA_NOESIS_PRIO_P2_NORMAL,
+            bool allow_evict_admit = true,
+            uint32_t sketch_freq = 1U) {
         if (kh == 0) return;
         size_t base = static_cast<size_t>(kh % static_cast<uint64_t>(n_sets)) * kWays;
-        auto live_prio_fn = [&](float sp, uint32_t df) -> float {
-            float dff = static_cast<float>(std::max(1U, df));
-            float idf = std::log(1.0f + (static_cast<float>(total_pages_seen) + 2.0f) / (dff + 0.5f));
-            return sp * 2.0f + idf / std::pow(dff, 0.35f);
+        const double n_eff = std::max(1.0, n_eff_pages);
+        const double tau = std::max(1.0, static_cast<double>(decay_tau_pages));
+        auto live_prio_fn = [&](float sp, uint32_t df, uint8_t pcls, int64_t lp, uint32_t sfreq) -> float {
+            double dff = static_cast<double>(std::max(1U, df));
+            double idf = std::log(1.0 + (n_eff + 2.0) / (dff + 0.5));
+            if (!enable_priority_decay) {
+                return static_cast<float>(sp * 2.0 + idf / std::pow(dff, 0.35));
+            }
+            // v2.5 ACT-R time-decayed & W-TinyLFU recurring-term dictionary priority:
+            // P0 user terms & P1 recurring/code terms strongly outrank 1-off low-spec noise!
+            double cls_bonus = (pcls == LLAMA_NOESIS_PRIO_P0_USER) ? 8.0
+                             : ((pcls == LLAMA_NOESIS_PRIO_P1_TERM) ? 4.5
+                                : ((pcls == LLAMA_NOESIS_PRIO_P3_CASUAL) ? -4.0 : 0.0));
+            double beta = (pcls == LLAMA_NOESIS_PRIO_P0_USER) ? 0.02
+                        : ((pcls == LLAMA_NOESIS_PRIO_P1_TERM) ? 0.07
+                           : ((pcls == LLAMA_NOESIS_PRIO_P3_CASUAL) ? 0.45 : 0.20));
+            double age = static_cast<double>(std::max<int64_t>(0, now_page - lp));
+            double decay_pen = beta * std::log1p(age / tau);
+            uint32_t eff_freq = std::max(df, sfreq);
+            double freq_term = (eff_freq >= 2U)
+                ? (1.10 * std::log1p(static_cast<double>(std::min<uint32_t>(eff_freq, 64U))))
+                : ((sp >= 1.25f || pcls <= LLAMA_NOESIS_PRIO_P1_TERM) ? 0.85 : -1.50);
+            // Penalize ubiquitous boilerplate (>25% of effective window)
+            double ub_pen = (dff > 0.25 * n_eff && n_eff >= 32.0) ? 2.5 : 0.0;
+            return static_cast<float>(cls_bonus + sp * 2.0 + 0.55 * idf + freq_term - decay_pen - ub_pen);
         };
         int32_t match_w = -1, empty_w = -1, evict_w = 0;
         float min_prio = std::numeric_limits<float>::infinity();
@@ -612,7 +866,7 @@ struct BoundedDict {
             if (key_hash[idx] == kh) { match_w = w; break; }
             if (key_hash[idx] == 0ULL && empty_w < 0) empty_w = w;
             if (key_hash[idx] != 0ULL) {
-                float lp = live_prio_fn(key_spec[idx], key_df[idx]);
+                float lp = live_prio_fn(key_spec[idx], key_df[idx], key_pcls[idx], key_lpage[idx], key_df[idx]);
                 key_prio[idx] = lp;
                 if (lp < min_prio) { min_prio = lp; evict_w = w; }
             }
@@ -622,17 +876,24 @@ struct BoundedDict {
             slot = base + match_w;
             if (inc_df && key_df[slot] < 0x7FFFFFFFU) key_df[slot] += 1U;
             if (spec > key_spec[slot]) key_spec[slot] = spec;
+            if (prio_cls < key_pcls[slot]) key_pcls[slot] = prio_cls;
+            key_lpage[slot] = now_page;
         } else {
             if (empty_w < 0) {
-                float new_prio = live_prio_fn(spec, inc_df ? 1U : 0U);
+                if (!allow_evict_admit) {
+                    return; // W-TinyLFU Doorkeeper: reject unverified 1-off noise once set is full!
+                }
+                float new_prio = live_prio_fn(spec, inc_df ? 1U : 0U, prio_cls, now_page, sketch_freq);
                 if (new_prio + 1e-4f < min_prio) {
-                    return; // Priority admission control: never evict higher-value code/rare keys with low-spec filler
+                    return; // Priority admission control: never evict higher-value P0/P1/code keys!
                 }
             }
             slot = base + (empty_w >= 0 ? empty_w : evict_w);
             key_hash[slot] = kh;
             key_df[slot] = inc_df ? 1U : 0U;
             key_spec[slot] = spec;
+            key_pcls[slot] = prio_cls;
+            key_lpage[slot] = now_page;
             size_t pbase = slot * m_post;
             for (int32_t j = 0; j < m_post; ++j) {
                 post_blk[pbase + j] = -1;
@@ -641,7 +902,7 @@ struct BoundedDict {
                 post_st[pbase + j]  = 0U;
             }
         }
-        key_prio[slot] = live_prio_fn(key_spec[slot], key_df[slot]);
+        key_prio[slot] = live_prio_fn(key_spec[slot], key_df[slot], key_pcls[slot], key_lpage[slot], sketch_freq);
 
         size_t pbase = slot * m_post;
         int32_t dst_j = -1;
@@ -718,10 +979,13 @@ struct llama_noesis_halo_ctx {
     int32_t D   = 256;
     int32_t P   = 16;
 
-    int32_t n_r = 256, n_m = 512, n_l = 1024, n_d = 256, n_tot = 2048;
-    int32_t r_off = 0, m_off = 256, l_off = 768, d_off = 1792;
+    int32_t n_r = 256, n_m = 512, n_l = 1024, n_xl = 512, n_d = 256, n_tot = 2560;
+    int32_t r_off = 0, m_off = 256, l_off = 768, xl_off = 1792, d_off = 2304;
+    int32_t n_d_p0 = 128, n_d_p1 = 128;
 
-    std::vector<float> inv_freq;
+    std::vector<float>  inv_freq;
+    std::vector<double> inv_freq_f64;
+    double  rope_freq_base = 0.0;
     int32_t rotary_dim = 0;
 
     // Pre-allocated Host Pyramid Zero-Cancellation Asymmetric INT8 KV (Carbon CRITICAL-1)
@@ -751,9 +1015,12 @@ struct llama_noesis_halo_ctx {
     std::vector<uint8_t>  block_valid;
     std::vector<uint8_t>  block_tier;
     std::vector<uint8_t>  block_state;
+    std::vector<uint8_t>  block_prio;
     std::vector<uint32_t> block_gen;
     std::vector<float>    block_sal;
     std::vector<uint32_t> block_hits;
+    std::vector<float>    block_hits_dec;
+    std::vector<int64_t>  block_last_hit_page;
     std::vector<int64_t>  block_span0;
     std::vector<int64_t>  block_span1;
     std::vector<int64_t>  block_orig_page;
@@ -771,8 +1038,9 @@ struct llama_noesis_halo_ctx {
     std::vector<int32_t> stage_r_tok;
     char                 stage_r_text[kTextCapPerBlock];
     int32_t              stage_r_len = 0;
+    uint8_t              stage_r_prio_hint = LLAMA_NOESIS_PRIO_AUTO;
 
-    // 4-slot staging for R->M and M->L coarsening (fixed pre-allocated)
+    // 4-slot staging for R->M, M->L, and L->XL coarsening (fixed pre-allocated)
     struct StageBlock {
         std::vector<float>   k; // [L_g, Hkv, P, Dh]
         std::vector<float>   v; // [L_g, Hkv, P, Dh]
@@ -783,24 +1051,32 @@ struct llama_noesis_halo_ctx {
         std::vector<int32_t> tok; // [P]
         int64_t orig_p0 = -1, orig_p1 = -1;
         uint8_t state = LLAMA_NOESIS_STATE_ACTIVE;
+        uint8_t prio  = LLAMA_NOESIS_PRIO_P2_NORMAL;
         char    text[kTextCapPerBlock];
     };
     StageBlock stage_m[4];
     StageBlock stage_l[4];
+    StageBlock stage_xl[4];
     int32_t stage_m_len = 0;
     int32_t stage_l_len = 0;
+    int32_t stage_xl_len = 0;
 
     // Ring pointers & counters
     int32_t r_ptr = 0, r_cnt = 0, last_r_blk = -1;
     int32_t m_ptr = 0, m_cnt = 0, last_m_blk = -1;
-    int32_t l_cnt = 0, d_cnt = 0;
+    int32_t l_ptr = 0, l_cnt = 0, last_l_blk = -1;
+    int32_t xl_cnt = 0, d_cnt = 0, d_p0_cnt = 0, d_p1_cnt = 0;
     int64_t committed_evicted_tokens = 0;
     int64_t sealed_pages_total = 0;
-    double  hnorm_sum = 0.0, knorm_sum = 0.0;
+    int64_t p0_pages_total = 0;
+    int64_t p1_pages_total = 0;
+    int64_t p3_pages_total = 0;
+    double  n_eff_pages = 0.0;
+    double  hnorm_mean = 0.0, knorm_mean = 0.0;
     int64_t norm_cnt = 0;
 
-    // Running semantic mean (float64) + Fixed O(1) Per-Turn Continuity State
-    std::vector<double> sem_run_sum; // [D]
+    // Stationary semantic mean (Welford <= ema_warmup_tokens, EMA beyond) + Fixed O(1) Per-Turn Continuity State
+    std::vector<double> sem_mean; // [D]
     int64_t sem_seen_total = 0;
     std::vector<float> turn_topic_ema; // [D]
     bool turn_topic_active = false;
@@ -809,7 +1085,8 @@ struct llama_noesis_halo_ctx {
     int32_t prev_turn_n = 0;
     int32_t turn_idx = 0;
 
-    BoundedDict dict;
+    BoundedDict   dict;
+    TinyLFUSketch sketch;
 
     // Tier-2.5 Compact Episode / Topic-Direction Gist Bank (strictly O(1) pre-allocated!)
     static constexpr int32_t kEpStems = 16;
@@ -824,6 +1101,7 @@ struct llama_noesis_halo_ctx {
     std::vector<float>   ep_tail;    // [n_ep, ep_d]
     std::vector<float>   ep_cur_sum; // [ep_d]
     std::vector<uint8_t> ep_valid;   // [n_ep]
+    std::vector<uint8_t> ep_prio;    // [n_ep]
     std::vector<int64_t> ep_p0;      // [n_ep]
     std::vector<int64_t> ep_p1;      // [n_ep]
     std::vector<int64_t> ep_hdr_p;   // [n_ep]
@@ -888,20 +1166,22 @@ struct llama_noesis_halo_ctx {
         tot += sem_iso.capacity() * sizeof(float) + sem_ctx.capacity() * sizeof(float);
         tot += slot_pos.capacity() * sizeof(int64_t) + slot_mult.capacity() * sizeof(int32_t);
         tot += slot_log_m.capacity() * sizeof(float) + slot_sal.capacity() * sizeof(float) + slot_tok.capacity() * sizeof(int32_t);
-        tot += block_valid.capacity() + block_tier.capacity() + block_state.capacity();
+        tot += block_valid.capacity() + block_tier.capacity() + block_state.capacity() + block_prio.capacity();
         tot += block_gen.capacity() * sizeof(uint32_t) + block_sal.capacity() * sizeof(float) + block_hits.capacity() * sizeof(uint32_t);
+        tot += block_hits_dec.capacity() * sizeof(float) + block_last_hit_page.capacity() * sizeof(int64_t);
         tot += block_span0.capacity() * sizeof(int64_t) + block_span1.capacity() * sizeof(int64_t);
         tot += block_orig_page.capacity() * sizeof(int64_t) + block_orig_page_end.capacity() * sizeof(int64_t);
         tot += block_log_m_max.capacity() * sizeof(float) + block_text.capacity();
         tot += stage_r_k.capacity() * sizeof(float) + stage_r_v.capacity() * sizeof(float) + stage_r_h.capacity() * sizeof(float);
-        tot += sem_run_sum.capacity() * sizeof(double) + turn_topic_ema.capacity() * sizeof(float);
+        tot += sem_mean.capacity() * sizeof(double) + turn_topic_ema.capacity() * sizeof(float);
         for (int i = 0; i < 4; ++i) {
             tot += stage_m[i].k.capacity() * sizeof(float) + stage_m[i].v.capacity() * sizeof(float) + stage_m[i].sem.capacity() * sizeof(float);
             tot += stage_l[i].k.capacity() * sizeof(float) + stage_l[i].v.capacity() * sizeof(float) + stage_l[i].sem.capacity() * sizeof(float);
+            tot += stage_xl[i].k.capacity() * sizeof(float) + stage_xl[i].v.capacity() * sizeof(float) + stage_xl[i].sem.capacity() * sizeof(float);
         }
-        tot += dict.host_bytes();
+        tot += dict.host_bytes() + sketch.host_bytes();
         tot += (ep_gist.capacity() + ep_dir.capacity() + ep_head.capacity() + ep_tail.capacity() + ep_cur_sum.capacity()) * sizeof(float);
-        tot += ep_valid.capacity() + (ep_p0.capacity() + ep_p1.capacity() + ep_hdr_p.capacity()) * sizeof(int64_t);
+        tot += ep_valid.capacity() + ep_prio.capacity() + (ep_p0.capacity() + ep_p1.capacity() + ep_hdr_p.capacity()) * sizeof(int64_t);
         tot += ep_pcnt.capacity() * sizeof(int32_t) + ep_sal_sum.capacity() * sizeof(float) + ep_hits.capacity() * sizeof(uint32_t);
         tot += ep_stem_h.capacity() * sizeof(uint64_t) + ep_stem_w.capacity() * sizeof(float) + ep_date_h.capacity() * sizeof(uint64_t);
         tot += tmp_ep_blk_sc.capacity() * sizeof(float) + tmp_ep_blk_id.capacity() * sizeof(int32_t);
@@ -991,6 +1271,56 @@ struct llama_noesis_halo_ctx {
         for (int32_t d = 0; d < D; ++d) c_prev[d] *= pinv;
     }
 
+    float class_beta(uint8_t prio) const {
+        switch (prio) {
+            case LLAMA_NOESIS_PRIO_P0_USER:   return cfg.beta_decay_p0;
+            case LLAMA_NOESIS_PRIO_P1_TERM:   return cfg.beta_decay_p1;
+            case LLAMA_NOESIS_PRIO_P3_CASUAL: return cfg.beta_decay_p3;
+            default:                          return cfg.beta_decay_p2;
+        }
+    }
+
+    static float class_base_bonus(uint8_t prio) {
+        switch (prio) {
+            case LLAMA_NOESIS_PRIO_P0_USER:   return 6.0f;
+            case LLAMA_NOESIS_PRIO_P1_TERM:   return 3.0f;
+            case LLAMA_NOESIS_PRIO_P3_CASUAL: return -3.0f;
+            default:                          return 0.0f;
+        }
+    }
+
+    float decayed_hits(int32_t b, int64_t now_page) const {
+        float h = block_hits_dec[b];
+        if (h <= 0.0f) return 0.0f;
+        int64_t dt = std::max<int64_t>(0, now_page - block_last_hit_page[b]);
+        if (dt == 0 || cfg.hit_decay_pages <= 0.0f) return h;
+        double arg = -static_cast<double>(dt) / static_cast<double>(cfg.hit_decay_pages);
+        if (arg < -60.0) return 0.0f;
+        return static_cast<float>(static_cast<double>(h) * std::exp(arg));
+    }
+
+    void record_block_hit(int32_t b, int64_t now_page) {
+        float h = decayed_hits(b, now_page);
+        block_hits_dec[b] = h + 1.0f;
+        block_last_hit_page[b] = now_page;
+        if (block_hits[b] < 0x7FFFFFFFU) block_hits[b]++;
+    }
+
+    float block_utility(int32_t b, int64_t now_page) const {
+        if (!block_valid[b] || block_state[b] == LLAMA_NOESIS_STATE_REVOKED) return -1e6f;
+        if (block_state[b] == LLAMA_NOESIS_STATE_SUPERSEDED) return -4.0f;
+        if (!cfg.enable_priority_decay) {
+            return block_sal[b] + 0.5f * std::log1p(static_cast<float>(block_hits[b]));
+        }
+        uint8_t prio = block_prio[b];
+        float h_dec = decayed_hits(b, now_page);
+        int64_t ref_page = std::max(block_orig_page_end[b], block_last_hit_page[b]);
+        double age = static_cast<double>(std::max<int64_t>(0, now_page - ref_page));
+        double tau = std::max(1.0, static_cast<double>(cfg.decay_tau_pages));
+        float time_pen = class_beta(prio) * static_cast<float>(std::log1p(age / tau));
+        return block_sal[b] + class_base_bonus(prio) + 0.65f * std::log1p(h_dec) - time_pen;
+    }
+
     void quantize_and_store_block(
             int32_t dst_b,
             uint8_t tier,
@@ -1005,12 +1335,16 @@ struct llama_noesis_halo_ctx {
             int64_t op1,
             uint8_t state,
             const char * txt,
-            const float * slog_m = nullptr) {
+            const float * slog_m = nullptr,
+            uint8_t prio = LLAMA_NOESIS_PRIO_P2_NORMAL) {
         block_gen[dst_b] += 1U;
         block_tier[dst_b] = tier;
         block_valid[dst_b] = 1;
         block_state[dst_b] = state;
+        block_prio[dst_b] = prio;
         block_hits[dst_b] = 0U;
+        block_hits_dec[dst_b] = 0.0f;
+        block_last_hit_page[dst_b] = op1;
         block_orig_page[dst_b] = op0;
         block_orig_page_end[dst_b] = op1;
 
@@ -1126,6 +1460,7 @@ struct llama_noesis_halo_ctx {
         dst.orig_p0 = block_orig_page[src_b];
         dst.orig_p1 = block_orig_page_end[src_b];
         dst.state   = block_state[src_b];
+        dst.prio    = block_prio[src_b];
         std::memcpy(dst.text, blk_text_ptr(src_b), kTextCapPerBlock);
     }
 
@@ -1242,8 +1577,8 @@ struct llama_noesis_halo_ctx {
 
             // v2.4 RMS-preserving Circular-Resultant attenuation `sqrt(r_j)` on RoPE pairs:
             // preserves low-frequency phase alignment (r_j -> 1) while suppressing high-frequency aliasing.
-            const bool apply_cr = cfg.enable_phase_aligned_coarsening && !inv_freq.empty() && groups[b].size() > 1;
-            const int32_t half_rot = apply_cr ? std::min<int32_t>(rotary_dim / 2, static_cast<int32_t>(inv_freq.size())) : 0;
+            const bool apply_cr = cfg.enable_phase_aligned_coarsening && !inv_freq_f64.empty() && groups[b].size() > 1;
+            const int32_t half_rot = apply_cr ? std::min<int32_t>(rotary_dim / 2, static_cast<int32_t>(inv_freq_f64.size())) : 0;
             std::vector<float> r_pair;
             if (apply_cr && half_rot > 0) {
                 r_pair.assign(static_cast<size_t>(half_rot), 1.0f);
@@ -1251,7 +1586,7 @@ struct llama_noesis_halo_ctx {
                     double cb = 0.0, sb = 0.0;
                     for (int32_t ii : groups[b]) {
                         double w_i = static_cast<double>(in_mult[ii]) * static_cast<double>(inv_mc);
-                        double ang = static_cast<double>(in_pos[ii] - pc) * static_cast<double>(inv_freq[j]);
+                        double ang = static_cast<double>(in_pos[ii] - pc) * inv_freq_f64[j];
                         cb += w_i * std::cos(ang);
                         sb += w_i * std::sin(ang);
                     }
@@ -1273,9 +1608,9 @@ struct llama_noesis_halo_ctx {
                         const float * vs = stages[g].v.data() + ((static_cast<size_t>(li) * Hkv + h) * P + s) * Dh;
                         float w = static_cast<float>(in_mult[ii]) * inv_mc;
                         double kn2 = 0.0;
-                        if (cfg.enable_phase_aligned_coarsening && !inv_freq.empty()) {
+                        if (cfg.enable_phase_aligned_coarsening && !inv_freq_f64.empty()) {
                             std::memcpy(k_rot_buf.data(), ks, static_cast<size_t>(Dh) * sizeof(float));
-                            rotate_key_fp32(k_rot_buf.data(), Dh, rotary_dim, inv_freq.data(), static_cast<float>(pc - in_pos[ii]), cfg.rope_interleaved);
+                            rotate_key_fp64(k_rot_buf.data(), Dh, rotary_dim, inv_freq_f64.data(), pc - in_pos[ii], cfg.rope_interleaved);
                             for (int32_t d = 0; d < Dh; ++d) {
                                 kd[d] += w * k_rot_buf[d];
                                 vd[d] += w * vs[d];
@@ -1358,14 +1693,16 @@ struct llama_noesis_halo_ctx {
         float sinv = 1.0f / std::sqrt(snrm);
         for (int32_t d = 0; d < D; ++d) sem_m[d] *= sinv;
 
-        // Combine belief state & truncated summary text
+        // Combine belief state, highest urgency priority class, & truncated summary text
         uint8_t comb_st = LLAMA_NOESIS_STATE_ACTIVE;
+        uint8_t comb_prio = LLAMA_NOESIS_PRIO_P3_CASUAL;
         bool any_rev = false, all_sup = true;
         char comb_txt[kTextCapPerBlock];
         comb_txt[0] = '\0';
         for (int32_t g = 0; g < 4; ++g) {
             if (stages[g].state == LLAMA_NOESIS_STATE_REVOKED) any_rev = true;
             if (stages[g].state != LLAMA_NOESIS_STATE_SUPERSEDED) all_sup = false;
+            if (stages[g].prio < comb_prio) comb_prio = stages[g].prio;
             size_t cur_l = std::strlen(comb_txt);
             if (cur_l + 4 < static_cast<size_t>(kTextCapPerBlock)) {
                 std::strncat(comb_txt, stages[g].text, static_cast<size_t>(kTextCapPerBlock - 1) - cur_l);
@@ -1377,20 +1714,43 @@ struct llama_noesis_halo_ctx {
         quantize_and_store_block(
             dst_b, dst_tier, sk.data(), sv.data(), sem_m.data(),
             spos.data(), smult.data(), ssal.data(), stok.data(),
-            stages[0].orig_p0, stages[3].orig_p1, comb_st, comb_txt, slog_m.data());
+            stages[0].orig_p0, stages[3].orig_p1, comb_st, comb_txt, slog_m.data(), comb_prio);
         update_sem_ctx(dst_b, prev_same_tier);
 
-        // Re-register surviving anchor token IDs in O(A)
-        for (int32_t s = 0; s < P; ++s) {
-            if (smult[s] == 1 && stok[s] >= 0) {
-                dict.register_posting(
-                    hash_tok_key(stok[s]), dst_b, block_gen[dst_b], block_gen.data(),
-                    1, std::min(1.5f, std::max(0.4f, ssal[s] * 0.5f)), comb_st, false);
+        // Re-register surviving anchor token IDs in O(A) (skip for P3 casual)
+        if (comb_prio != LLAMA_NOESIS_PRIO_P3_CASUAL) {
+            for (int32_t s = 0; s < P; ++s) {
+                if (smult[s] == 1 && stok[s] >= 0) {
+                    uint64_t kh = hash_tok_key(stok[s]);
+                    uint32_t sfreq = sketch.estimate(kh);
+                    bool allow_ev = !cfg.enable_priority_decay || (comb_prio <= LLAMA_NOESIS_PRIO_P1_TERM) || (sfreq >= 2U);
+                    dict.register_posting(
+                        kh, dst_b, block_gen[dst_b], block_gen.data(),
+                        1, std::min(1.5f, std::max(0.4f, ssal[s] * 0.5f)), comb_st, false,
+                        comb_prio, allow_ev, std::max<uint32_t>(1U, sfreq));
+                }
             }
         }
     }
 
-    int32_t pick_tier_l_slot(float new_prio) {
+    int32_t pick_tier_xl_slot(float new_util) {
+        if (n_xl <= 0) return -1;
+        if (xl_cnt < n_xl) {
+            int32_t dst = xl_off + xl_cnt;
+            xl_cnt++;
+            return dst;
+        }
+        int32_t worst_b = -1;
+        float worst_p = std::numeric_limits<float>::infinity();
+        for (int32_t i = 0; i < n_xl; ++i) {
+            int32_t gb = xl_off + i;
+            float p = block_utility(gb, sealed_pages_total);
+            if (p < worst_p) { worst_p = p; worst_b = gb; }
+        }
+        return (worst_b >= 0 && new_util > worst_p) ? worst_b : -1;
+    }
+
+    int32_t pick_tier_l_slot(float new_util) {
         if (l_cnt < n_l) {
             int32_t dst = l_off + l_cnt;
             l_cnt++;
@@ -1400,40 +1760,60 @@ struct llama_noesis_halo_ctx {
         float worst_p = std::numeric_limits<float>::infinity();
         for (int32_t i = 0; i < n_l; ++i) {
             int32_t gb = l_off + i;
-            float p = (block_state[gb] == LLAMA_NOESIS_STATE_REVOKED) ? -1e6f
-                    : ((block_state[gb] == LLAMA_NOESIS_STATE_SUPERSEDED) ? -2.0f
-                       : (block_sal[gb] + 0.5f * std::log(1.0f + static_cast<float>(block_hits[gb]))));
+            float p = block_utility(gb, sealed_pages_total);
             if (p < worst_p) { worst_p = p; worst_b = gb; }
         }
-        return (new_prio > worst_p) ? worst_b : -1;
+        return (worst_b >= 0 && new_util > worst_p) ? worst_b : -1;
     }
 
-    int32_t pick_tier_d_slot(float eff_spec) {
-        if (d_cnt < n_d) {
-            int32_t dst = d_off + d_cnt;
-            d_cnt++;
-            return dst;
+    int32_t pick_tier_d_slot(float eff_spec, uint8_t prio) {
+        if (n_d <= 0 || prio == LLAMA_NOESIS_PRIO_P3_CASUAL) return -1;
+        // Partitioned Tier-D: [0..n_d_p0-1] dedicated to P0 user directives; [n_d_p0..n_d-1] for P1 terms/codes.
+        // P1/P2 can NEVER evict a P0 user directive!
+        int32_t part_begin = 0, part_end = n_d;
+        bool is_p0 = (prio == LLAMA_NOESIS_PRIO_P0_USER);
+        if (cfg.enable_priority_decay && n_d >= 2) {
+            if (is_p0) {
+                part_begin = 0;
+                part_end = n_d_p0;
+            } else {
+                part_begin = n_d_p0;
+                part_end = n_d;
+            }
         }
-        // v2.4 Superseded-Code Shield replacement order:
-        // 0: Revoked/Empty -> 2: Superseded non-code (spec<1.4) -> 3: Active non-code
-        // -> 4: Superseded Code/ID (spec>=1.4) -> 5: Active Code/ID (spec>=1.4)
-        int32_t new_cls = (eff_spec >= 1.40f) ? 5 : 3;
+        for (int32_t i = part_begin; i < part_end; ++i) {
+            int32_t gb = d_off + i;
+            if (!block_valid[gb] || block_state[gb] == LLAMA_NOESIS_STATE_EMPTY ||
+                block_state[gb] == LLAMA_NOESIS_STATE_REVOKED) {
+                if (!block_valid[gb]) {
+                    d_cnt++;
+                    if (i < n_d_p0) d_p0_cnt++;
+                    else d_p1_cnt++;
+                }
+                return gb;
+            }
+        }
+        // Partition full: Superseded-Code Shield + ACT-R time-decayed utility replacement
+        int32_t new_cls = is_p0 ? 6 : ((eff_spec >= 1.40f) ? 5 : 3);
+        const double tau = std::max(1.0, static_cast<double>(cfg.decay_tau_pages));
+        const double beta_p = static_cast<double>(class_beta(prio));
         int32_t worst_b = -1;
         int32_t worst_cls = 999;
         float worst_p = std::numeric_limits<float>::infinity();
-        for (int32_t i = 0; i < n_d; ++i) {
+        for (int32_t i = part_begin; i < part_end; ++i) {
             int32_t gb = d_off + i;
             int32_t cls_i = 3;
             float p = 0.0f;
-            if (block_state[gb] == LLAMA_NOESIS_STATE_REVOKED ||
-                block_state[gb] == LLAMA_NOESIS_STATE_EMPTY || !block_valid[gb]) {
-                return gb;
-            } else if (block_state[gb] == LLAMA_NOESIS_STATE_SUPERSEDED) {
+            float h_dec = cfg.enable_priority_decay ? decayed_hits(gb, sealed_pages_total) : static_cast<float>(block_hits[gb]);
+            int64_t ref_p = std::max(block_orig_page_end[gb], block_last_hit_page[gb]);
+            double age = static_cast<double>(std::max<int64_t>(0, sealed_pages_total - ref_p));
+            float t_pen = cfg.enable_priority_decay ? static_cast<float>(beta_p * std::log1p(age / tau)) : 0.0f;
+            if (block_state[gb] == LLAMA_NOESIS_STATE_SUPERSEDED) {
                 cls_i = (dict.tier_d_spec[i] >= 1.40f) ? 4 : 2;
-                p = dict.tier_d_spec[i];
+                p = dict.tier_d_spec[i] - t_pen;
             } else {
-                cls_i = (dict.tier_d_spec[i] >= 1.40f) ? 5 : 3;
-                p = dict.tier_d_spec[i] + 0.5f * std::log(1.0f + static_cast<float>(block_hits[gb]));
+                cls_i = (block_prio[gb] == LLAMA_NOESIS_PRIO_P0_USER) ? 6 : ((dict.tier_d_spec[i] >= 1.40f) ? 5 : 3);
+                p = dict.tier_d_spec[i] + 0.55f * std::log1p(h_dec) - t_pen;
             }
             if (cls_i < worst_cls || (cls_i == worst_cls && p < worst_p)) {
                 worst_cls = cls_i;
@@ -1444,17 +1824,66 @@ struct llama_noesis_halo_ctx {
         return (worst_b >= 0 && (worst_cls < new_cls || (worst_cls == new_cls && eff_spec > worst_p))) ? worst_b : -1;
     }
 
+    void promote_l_to_xl(int32_t src_l) {
+        if (n_xl <= 0) return;
+        copy_block_to_stage(src_l, stage_xl[stage_xl_len]);
+        stage_xl_len++;
+        if (stage_xl_len == 4) {
+            float avg_sal = 0.0f;
+            uint8_t comb_prio = LLAMA_NOESIS_PRIO_P3_CASUAL;
+            int64_t max_op1 = -1;
+            for (int g = 0; g < 4; ++g) {
+                if (stage_xl[g].prio < comb_prio) comb_prio = stage_xl[g].prio;
+                if (stage_xl[g].orig_p1 > max_op1) max_op1 = stage_xl[g].orig_p1;
+                for (int s = 0; s < P; ++s) avg_sal += stage_xl[g].sal[s];
+            }
+            avg_sal /= static_cast<float>(4 * P);
+            double age = static_cast<double>(std::max<int64_t>(0, sealed_pages_total - max_op1));
+            double tau = std::max(1.0, static_cast<double>(cfg.decay_tau_pages));
+            float new_util = cfg.enable_priority_decay
+                ? (avg_sal + class_base_bonus(comb_prio) - class_beta(comb_prio) * static_cast<float>(std::log1p(age / tau)))
+                : avg_sal;
+            // Drop pure-casual macro blocks once XL is full
+            if (!(cfg.enable_priority_decay && comb_prio == LLAMA_NOESIS_PRIO_P3_CASUAL && xl_cnt >= n_xl)) {
+                int32_t dst_xl = pick_tier_xl_slot(new_util);
+                if (dst_xl >= 0) {
+                    coarsen_4_to_1(stage_xl, cfg.xl_anchors, LLAMA_NOESIS_TIER_XL, dst_xl, -1);
+                }
+            }
+            stage_xl_len = 0;
+        }
+    }
+
     void promote_m_to_l(int32_t src_m) {
         copy_block_to_stage(src_m, stage_l[stage_l_len]);
         stage_l_len++;
         if (stage_l_len == 4) {
-            float avg_sal = 0.0f;
-            for (int g = 0; g < 4; ++g)
-                for (int s = 0; s < P; ++s) avg_sal += stage_l[g].sal[s];
-            avg_sal /= static_cast<float>(4 * P);
-            int32_t dst_l = pick_tier_l_slot(avg_sal);
-            if (dst_l >= 0) {
-                coarsen_4_to_1(stage_l, cfg.long_anchors, LLAMA_NOESIS_TIER_L, dst_l, -1);
+            if (n_xl > 0) {
+                int32_t dst_l = l_off + l_ptr;
+                if (block_valid[dst_l]) promote_l_to_xl(dst_l);
+                coarsen_4_to_1(stage_l, cfg.long_anchors, LLAMA_NOESIS_TIER_L, dst_l, last_l_blk);
+                last_l_blk = dst_l;
+                l_ptr = (l_ptr + 1) % n_l;
+                if (l_cnt < n_l) l_cnt++;
+            } else {
+                float avg_sal = 0.0f;
+                uint8_t comb_prio = LLAMA_NOESIS_PRIO_P3_CASUAL;
+                int64_t max_op1 = -1;
+                for (int g = 0; g < 4; ++g) {
+                    if (stage_l[g].prio < comb_prio) comb_prio = stage_l[g].prio;
+                    if (stage_l[g].orig_p1 > max_op1) max_op1 = stage_l[g].orig_p1;
+                    for (int s = 0; s < P; ++s) avg_sal += stage_l[g].sal[s];
+                }
+                avg_sal /= static_cast<float>(4 * P);
+                double age = static_cast<double>(std::max<int64_t>(0, sealed_pages_total - max_op1));
+                double tau = std::max(1.0, static_cast<double>(cfg.decay_tau_pages));
+                float new_util = cfg.enable_priority_decay
+                    ? (avg_sal + class_base_bonus(comb_prio) - class_beta(comb_prio) * static_cast<float>(std::log1p(age / tau)))
+                    : avg_sal;
+                int32_t dst_l = pick_tier_l_slot(new_util);
+                if (dst_l >= 0) {
+                    coarsen_4_to_1(stage_l, cfg.long_anchors, LLAMA_NOESIS_TIER_L, dst_l, -1);
+                }
             }
             stage_l_len = 0;
         }
@@ -1476,11 +1905,51 @@ struct llama_noesis_halo_ctx {
 
     void seal_stage_r_page() {
         int64_t page_id = sealed_pages_total++;
-        dict.total_pages_seen = sealed_pages_total;
+        n_eff_pages += 1.0;
+        if (cfg.idf_window_pages > 0 && sealed_pages_total > 0 &&
+            (sealed_pages_total % static_cast<int64_t>(cfg.idf_window_pages)) == 0) {
+            n_eff_pages *= 0.5;
+            sketch.halve_cms();
+            dict.halve_df();
+        }
+        if (cfg.dk_reset_pages > 0 && sealed_pages_total > 0 &&
+            (sealed_pages_total % static_cast<int64_t>(cfg.dk_reset_pages)) == 0) {
+            sketch.reset_doorkeeper();
+        }
+        dict.n_eff_pages = n_eff_pages;
+        dict.now_page = page_id;
+        dict.decay_tau_pages = cfg.decay_tau_pages;
+        dict.enable_priority_decay = cfg.enable_priority_decay;
+
         std::string page_txt(stage_r_text);
+        const double N_eff = std::max(1.0, n_eff_pages);
 
         auto ids_nodate = extract_identifiers(page_txt, true);
         auto ids_all    = extract_identifiers(page_txt, false);
+        std::unordered_set<std::string> id_norms;
+        for (const auto & e : ids_nodate) id_norms.insert(e.norm);
+        auto c_stems = extract_content_stems(page_txt, id_norms);
+
+        // Touch W-TinyLFU Doorkeeper + CMS for identifiers and content stems (strictly O(1)!)
+        bool has_recurring_term = false;
+        std::vector<std::pair<bool, uint32_t>> id_sketch_info(ids_all.size(), {false, 1U});
+        for (size_t i = 0; i < std::min<size_t>(10, ids_all.size()); ++i) {
+            uint64_t kh = hash_str_key(ids_all[i].norm, 2);
+            uint32_t est = 1U;
+            bool passed = sketch.touch(kh, est);
+            id_sketch_info[i] = {passed, est};
+            if (passed && ids_all[i].spec >= 0.95f && static_cast<double>(est) <= 0.20 * N_eff + 4.0) {
+                has_recurring_term = true;
+            }
+        }
+        std::vector<std::pair<bool, uint32_t>> stem_sketch_info(c_stems.size(), {false, 1U});
+        for (size_t i = 0; i < std::min<size_t>(12, c_stems.size()); ++i) {
+            uint64_t csh = hash_str_key(c_stems[i], 3);
+            uint32_t est = 1U;
+            bool passed = sketch.touch(csh, est);
+            stem_sketch_info[i] = {passed, est};
+        }
+
         float max_rare_spec = 0.0f, max_id_spec = 0.0f;
         for (const auto & e : ids_nodate) {
             if (e.spec > max_id_spec) max_id_spec = e.spec;
@@ -1489,19 +1958,58 @@ struct llama_noesis_halo_ctx {
             if (rsp > max_rare_spec) max_rare_spec = rsp;
         }
 
-        double mean_h = (hnorm_sum / std::max<int64_t>(1, norm_cnt)) + 1e-6;
-        double mean_k = (knorm_sum / std::max<int64_t>(1, norm_cnt)) + 1e-6;
+        // Priority Classification (P0 User Directive / P1 Terminology & Codes / P2 Normal / P3 Casual)
+        const bool is_rev = has_revision_marker(page_txt);
+        const bool is_dir = has_user_directive_marker(page_txt);
+        const bool is_def = has_definition_marker(page_txt);
+        const bool is_cas = has_casual_chatter_marker(page_txt);
+        uint8_t page_prio = LLAMA_NOESIS_PRIO_P2_NORMAL;
+        if (stage_r_prio_hint <= LLAMA_NOESIS_PRIO_P3_CASUAL) {
+            page_prio = stage_r_prio_hint;
+        } else if (cfg.enable_priority_decay) {
+            if (is_dir) {
+                page_prio = LLAMA_NOESIS_PRIO_P0_USER;
+            } else if (is_def || max_id_spec >= 1.25f || has_recurring_term || (is_rev && max_id_spec >= 0.70f)) {
+                page_prio = LLAMA_NOESIS_PRIO_P1_TERM;
+            } else if (!page_txt.empty() && (is_cas || (ids_nodate.empty() && c_stems.size() <= 1))) {
+                page_prio = LLAMA_NOESIS_PRIO_P3_CASUAL;
+            } else {
+                page_prio = LLAMA_NOESIS_PRIO_P2_NORMAL;
+            }
+        }
+        if (page_prio == LLAMA_NOESIS_PRIO_P0_USER) p0_pages_total++;
+        else if (page_prio == LLAMA_NOESIS_PRIO_P1_TERM) p1_pages_total++;
+        else if (page_prio == LLAMA_NOESIS_PRIO_P3_CASUAL) p3_pages_total++;
+
+        double mean_h = hnorm_mean + 1e-6;
+        double mean_k = knorm_mean + 1e-6;
         std::vector<float> tok_sal(P, 0.0f);
         float max_sal = 0.0f;
+        const double log_n_eff_2 = std::max(1.0, std::log(N_eff + 2.0));
         for (int32_t s = 0; s < P; ++s) {
             int32_t tid = stage_r_tok[s];
             uint32_t df_t = (tid >= 0) ? dict.lookup_df(hash_tok_key(tid)) : 0U;
-            float idf_raw = std::log(1.0f + (static_cast<float>(sealed_pages_total) + 1.0f) / (static_cast<float>(df_t) + 0.5f));
-            float idf_norm = std::min(1.0f, idf_raw / std::max(1.0f, std::log(static_cast<float>(sealed_pages_total) + 2.0f)));
+            double idf_raw = std::log(1.0 + (N_eff + 1.0) / (static_cast<double>(df_t) + 0.5));
+            float idf_norm = static_cast<float>(std::min(1.0, idf_raw / log_n_eff_2));
             float h_exc = std::max(0.0f, static_cast<float>(stage_r_hnorm[s] / mean_h) - 1.0f);
             float k_exc = std::max(0.0f, static_cast<float>(stage_r_knorm[s] / mean_k) - 1.0f);
-            float id_term = !ids_nodate.empty() ? (1.25f * max_id_spec) : ((df_t <= 1U && sealed_pages_total >= 8) ? 1.8f : 0.0f);
-            tok_sal[s] = id_term + idf_norm + 0.5f * std::min(2.0f, h_exc) + 0.25f * std::min(2.0f, k_exc);
+            float id_term = 0.0f;
+            if (!cfg.enable_priority_decay) {
+                id_term = !ids_nodate.empty() ? (1.25f * max_id_spec) : ((df_t <= 1U && sealed_pages_total >= 8) ? 1.8f : 0.0f);
+            } else if (page_prio == LLAMA_NOESIS_PRIO_P0_USER) {
+                id_term = std::max(2.00f, 1.25f * max_id_spec);
+            } else if (page_prio == LLAMA_NOESIS_PRIO_P1_TERM) {
+                id_term = std::max(1.35f, 1.25f * max_id_spec);
+            } else if (!ids_nodate.empty() && page_prio != LLAMA_NOESIS_PRIO_P3_CASUAL) {
+                id_term = 1.00f * max_id_spec;
+            } else if (page_txt.empty() && df_t <= 1U && sealed_pages_total >= 8) {
+                id_term = 1.8f; // synthetic token-only fallback
+            }
+            float raw_sal = id_term + idf_norm + 0.5f * std::min(2.0f, h_exc) + 0.25f * std::min(2.0f, k_exc);
+            if (cfg.enable_priority_decay && page_prio == LLAMA_NOESIS_PRIO_P3_CASUAL) {
+                raw_sal *= 0.35f;
+            }
+            tok_sal[s] = raw_sal;
             if (tok_sal[s] > max_sal) max_sal = tok_sal[s];
         }
 
@@ -1529,15 +2037,16 @@ struct llama_noesis_halo_ctx {
         quantize_and_store_block(
             dst_r, LLAMA_NOESIS_TIER_R, stage_r_k.data(), stage_r_v.data(), sem_p.data(),
             stage_r_pos.data(), ones.data(), tok_sal.data(), stage_r_tok.data(),
-            page_id, page_id, LLAMA_NOESIS_STATE_ACTIVE, stage_r_text);
+            page_id, page_id, LLAMA_NOESIS_STATE_ACTIVE, stage_r_text, nullptr, page_prio);
         update_sem_ctx(dst_r, last_r_blk);
         last_r_blk = dst_r;
         r_ptr = (r_ptr + 1) % n_r;
         if (r_cnt < n_r) r_cnt++;
 
-        // Tier-D verbatim pinning + Safe Active Revision detection
-        bool is_rev = has_revision_marker(page_txt);
-        bool pin_d = (n_d > 0) && (
+        // Tier-D verbatim pinning (P3 Casual strictly bypassed; P0 User always pinned into dedicated D_P0!)
+        bool pin_d = (n_d > 0) && (page_prio != LLAMA_NOESIS_PRIO_P3_CASUAL) && (
+            (page_prio == LLAMA_NOESIS_PRIO_P0_USER) ||
+            (is_def && (!ids_nodate.empty() || !c_stems.empty())) ||
             (max_rare_spec >= 1.00f && max_sal >= cfg.pin_salience_thresh) ||
             (max_rare_spec >= 1.40f) ||
             (is_rev && max_id_spec >= 0.70f) ||
@@ -1545,13 +2054,15 @@ struct llama_noesis_halo_ctx {
         );
         int32_t reg_blk = dst_r;
         if (pin_d) {
-            float eff_sp = std::max(max_rare_spec, is_rev ? max_id_spec : (max_sal * 0.4f));
-            int32_t dst_d = pick_tier_d_slot(eff_sp);
+            float eff_sp = std::max(max_rare_spec,
+                (page_prio == LLAMA_NOESIS_PRIO_P0_USER) ? std::max(2.20f, max_id_spec)
+                : (is_rev ? max_id_spec : (is_def ? std::max(1.50f, max_id_spec) : (max_sal * 0.4f))));
+            int32_t dst_d = pick_tier_d_slot(eff_sp, page_prio);
             if (dst_d >= 0) {
                 quantize_and_store_block(
                     dst_d, LLAMA_NOESIS_TIER_D, stage_r_k.data(), stage_r_v.data(), sem_p.data(),
                     stage_r_pos.data(), ones.data(), tok_sal.data(), stage_r_tok.data(),
-                    page_id, page_id, LLAMA_NOESIS_STATE_ACTIVE, stage_r_text);
+                    page_id, page_id, LLAMA_NOESIS_STATE_ACTIVE, stage_r_text, nullptr, page_prio);
                 std::memcpy(
                     sem_ctx.data() + static_cast<size_t>(dst_d) * D,
                     sem_ctx.data() + static_cast<size_t>(dst_r) * D,
@@ -1634,51 +2145,70 @@ struct llama_noesis_halo_ctx {
         }
 
         uint32_t reg_gen = block_gen[reg_blk];
-        // Register string identifiers + temporal terms + ALL P unique tokens (strictly O(1)!)
-        for (size_t i = 0; i < std::min<size_t>(10, ids_all.size()); ++i) {
-            dict.register_posting(hash_str_key(ids_all[i].norm, 2), reg_blk, reg_gen, block_gen.data(), 1, ids_all[i].spec, LLAMA_NOESIS_STATE_ACTIVE, true);
-            size_t dash = ids_all[i].norm.find('-');
-            if (dash != std::string::npos) {
-                size_t p0 = 0;
-                while (p0 < ids_all[i].norm.size()) {
-                    size_t d1 = ids_all[i].norm.find('-', p0);
-                    std::string part = (d1 == std::string::npos) ? ids_all[i].norm.substr(p0) : ids_all[i].norm.substr(p0, d1 - p0);
-                    if (part.size() >= 3) {
-                        dict.register_posting(hash_str_key(part, 2), reg_blk, reg_gen, block_gen.data(), 1, ids_all[i].spec * 0.85f, LLAMA_NOESIS_STATE_ACTIVE, true);
+        std::vector<std::pair<uint64_t, float>> ep_stems;
+        // P3 Casual bypasses BoundedDict & Episode Gist completely (zero pollution at 500M!)
+        if (!(cfg.enable_priority_decay && page_prio == LLAMA_NOESIS_PRIO_P3_CASUAL)) {
+            const bool urgent_page = (page_prio == LLAMA_NOESIS_PRIO_P0_USER) || is_def || is_rev;
+            for (size_t i = 0; i < std::min<size_t>(10, ids_all.size()); ++i) {
+                uint64_t kh = hash_str_key(ids_all[i].norm, 2);
+                bool passed_dk = id_sketch_info[i].first;
+                uint32_t sfreq = id_sketch_info[i].second;
+                bool allow_ev = !cfg.enable_priority_decay || urgent_page || (ids_all[i].spec >= 1.25f) || passed_dk;
+                uint8_t kcls = (page_prio == LLAMA_NOESIS_PRIO_P0_USER) ? LLAMA_NOESIS_PRIO_P0_USER
+                             : ((ids_all[i].spec >= 1.25f || is_def || passed_dk) ? LLAMA_NOESIS_PRIO_P1_TERM : page_prio);
+                dict.register_posting(kh, reg_blk, reg_gen, block_gen.data(), 1, ids_all[i].spec,
+                                      LLAMA_NOESIS_STATE_ACTIVE, true, kcls, allow_ev, sfreq);
+                size_t dash = ids_all[i].norm.find('-');
+                if (dash != std::string::npos) {
+                    size_t p0 = 0;
+                    while (p0 < ids_all[i].norm.size()) {
+                        size_t d1 = ids_all[i].norm.find('-', p0);
+                        std::string part = (d1 == std::string::npos) ? ids_all[i].norm.substr(p0) : ids_all[i].norm.substr(p0, d1 - p0);
+                        if (part.size() >= 3) {
+                            dict.register_posting(hash_str_key(part, 2), reg_blk, reg_gen, block_gen.data(), 1,
+                                                  ids_all[i].spec * 0.85f, LLAMA_NOESIS_STATE_ACTIVE, true, kcls, allow_ev, sfreq);
+                        }
+                        if (d1 == std::string::npos) break;
+                        p0 = d1 + 1;
                     }
-                    if (d1 == std::string::npos) break;
-                    p0 = d1 + 1;
                 }
             }
-        }
-        for (int32_t s = 0; s < P; ++s) {
-            int32_t tid = stage_r_tok[s];
-            if (tid < 0) continue;
-            dict.register_posting(hash_tok_key(tid), reg_blk, reg_gen, block_gen.data(), 1, std::min(1.5f, std::max(0.35f, tok_sal[s] * 0.5f)), LLAMA_NOESIS_STATE_ACTIVE, true);
+            for (int32_t s = 0; s < P; ++s) {
+                int32_t tid = stage_r_tok[s];
+                if (tid < 0) continue;
+                uint64_t tkh = hash_tok_key(tid);
+                uint32_t test = 1U;
+                bool tpass = sketch.touch(tkh, test);
+                bool allow_ev = !cfg.enable_priority_decay || urgent_page || tpass;
+                dict.register_posting(tkh, reg_blk, reg_gen, block_gen.data(), 1,
+                                      std::min(1.5f, std::max(0.35f, tok_sal[s] * 0.5f)),
+                                      LLAMA_NOESIS_STATE_ACTIVE, true, page_prio, allow_ev, test);
+            }
+
+            // Register lowercase content stems (namespace=3, spec=0.40 -> never triggers Tier-D pin!)
+            for (size_t i = 0; i < std::min<size_t>(8, ids_nodate.size()); ++i) {
+                uint64_t sh = hash_str_key(ids_nodate[i].norm, 2);
+                uint32_t dfe = dict.lookup_df(sh);
+                float idfe = static_cast<float>(std::log(1.0 + (N_eff + 1.0) / (static_cast<double>(dfe) + 0.5)));
+                ep_stems.emplace_back(sh, ids_nodate[i].spec * idfe);
+            }
+            for (size_t i = 0; i < std::min<size_t>(12, c_stems.size()); ++i) {
+                uint64_t csh = hash_str_key(c_stems[i], 3);
+                bool spass = stem_sketch_info[i].first;
+                uint32_t sfreq = stem_sketch_info[i].second;
+                bool allow_ev = !cfg.enable_priority_decay || urgent_page || spass;
+                uint8_t scls = (page_prio == LLAMA_NOESIS_PRIO_P0_USER) ? LLAMA_NOESIS_PRIO_P0_USER
+                             : ((is_def || (spass && sfreq >= 3U)) ? LLAMA_NOESIS_PRIO_P1_TERM : page_prio);
+                dict.register_posting(csh, reg_blk, reg_gen, block_gen.data(), 1, 0.40f,
+                                      LLAMA_NOESIS_STATE_ACTIVE, true, scls, allow_ev, sfreq);
+                uint32_t dfc = dict.lookup_df(csh);
+                float idfc = static_cast<float>(std::log(1.0 + (N_eff + 1.0) / (static_cast<double>(dfc) + 0.5)));
+                ep_stems.emplace_back(csh, 0.70f * idfc);
+            }
         }
 
-        // Register lowercase content stems (namespace=3, spec=0.40 -> never triggers Tier-D pin!)
-        std::unordered_set<std::string> id_norms;
-        std::vector<std::pair<uint64_t, float>> ep_stems;
-        float N_p = static_cast<float>(std::max<int64_t>(1, sealed_pages_total));
-        for (size_t i = 0; i < std::min<size_t>(8, ids_nodate.size()); ++i) {
-            id_norms.insert(ids_nodate[i].norm);
-            uint64_t sh = hash_str_key(ids_nodate[i].norm, 2);
-            uint32_t dfe = dict.lookup_df(sh);
-            float idfe = std::log(1.0f + (N_p + 1.0f) / (static_cast<float>(dfe) + 0.5f));
-            ep_stems.emplace_back(sh, ids_nodate[i].spec * idfe);
-        }
-        auto c_stems = extract_content_stems(page_txt, id_norms);
-        for (size_t i = 0; i < std::min<size_t>(12, c_stems.size()); ++i) {
-            uint64_t csh = hash_str_key(c_stems[i], 3);
-            dict.register_posting(csh, reg_blk, reg_gen, block_gen.data(), 1, 0.40f, LLAMA_NOESIS_STATE_ACTIVE, true);
-            uint32_t dfc = dict.lookup_df(csh);
-            float idfc = std::log(1.0f + (N_p + 1.0f) / (static_cast<float>(dfc) + 0.5f));
-            ep_stems.emplace_back(csh, 0.70f * idfc);
-        }
-
-        // Update Compact Episode / Topic-Direction Gist Bank (strictly O(1), chunk-size invariant!)
-        if (cfg.enable_episode_gist && n_ep > 0) {
+        // Update Compact Episode / Topic-Direction Gist Bank (strictly O(1), chunk-size invariant; P3 casual bypassed!)
+        if (cfg.enable_episode_gist && n_ep > 0 && !(cfg.enable_priority_decay && page_prio == LLAMA_NOESIS_PRIO_P3_CASUAL)) {
             project_gist_vec(sem_raw.data(), tmp_gist_p.data());
             const float * g_page = tmp_gist_p.data();
             bool has_struct_bnd = (page_txt.find("[Session") != std::string::npos || page_txt.find("\n\n") != std::string::npos);
@@ -1708,15 +2238,22 @@ struct llama_noesis_halo_ctx {
                     ep_cnt++;
                 } else {
                     float min_pr = 1e30f;
+                    const double tau = std::max(1.0, static_cast<double>(cfg.decay_tau_pages));
                     for (int32_t e = 0; e < n_ep; ++e) {
                         if (e == ep_cur) continue;
-                        float pr = (ep_sal_sum[e] / std::max(1, ep_pcnt[e])) + 0.6f * std::log1p(static_cast<float>(ep_hits[e]));
+                        float base_e = (ep_sal_sum[e] / std::max(1, ep_pcnt[e])) + 0.6f * std::log1p(static_cast<float>(ep_hits[e]));
+                        float pr = base_e;
+                        if (cfg.enable_priority_decay) {
+                            double age_e = static_cast<double>(std::max<int64_t>(0, page_id - ep_p1[e]));
+                            pr = base_e + class_base_bonus(ep_prio[e]) - class_beta(ep_prio[e]) * static_cast<float>(std::log1p(age_e / tau));
+                        }
                         if (pr < min_pr) { min_pr = pr; slot = e; }
                     }
                 }
                 ep_cur = slot;
                 ep_created_total++;
                 ep_valid[slot] = 1;
+                ep_prio[slot] = page_prio;
                 ep_p0[slot] = page_id;
                 ep_p1[slot] = page_id;
                 ep_hdr_p[slot] = page_id;
@@ -1738,6 +2275,7 @@ struct llama_noesis_halo_ctx {
                 ep_p1[slot] = page_id;
                 ep_pcnt[slot]++;
                 ep_sal_sum[slot] += avg_sal;
+                if (page_prio < ep_prio[slot]) ep_prio[slot] = page_prio;
                 float gn = 1e-12f, tn = 1e-12f;
                 float * gp = ep_gist.data() + static_cast<size_t>(slot) * ep_d;
                 float * hp = ep_head.data() + static_cast<size_t>(slot) * ep_d;
@@ -1781,6 +2319,7 @@ struct llama_noesis_halo_ctx {
             }
         }
         stage_r_text[0] = '\0';
+        stage_r_prio_hint = LLAMA_NOESIS_PRIO_AUTO;
     }
 };
 
@@ -1822,6 +2361,19 @@ llama_noesis_halo_config llama_noesis_halo_default_config(void) {
     c.enable_phase_aligned_coarsening = true;
     c.rope_interleaved = false;
     c.rephase_recall_beyond = 16384;
+    // Unbounded Context (500M -> inf) Stationary Statistics, Tier-XL & ACT-R Priority Decay
+    c.n_xl_blocks = 512;
+    c.xl_anchors = 2;
+    c.idf_window_pages = 16384;
+    c.dk_reset_pages = 8192;
+    c.ema_warmup_tokens = 65536;
+    c.decay_tau_pages = 256.0f;
+    c.beta_decay_p0 = 0.02f;
+    c.beta_decay_p1 = 0.07f;
+    c.beta_decay_p2 = 0.20f;
+    c.beta_decay_p3 = 0.45f;
+    c.hit_decay_pages = 65536.0f;
+    c.enable_priority_decay = true;
     return c;
 }
 
@@ -1847,19 +2399,27 @@ llama_noesis_halo_ctx * llama_noesis_halo_init(
     ctx->D   = std::max(1, hidden_size);
     ctx->P   = std::max(4, ctx->cfg.page_size);
 
-    ctx->n_r = std::max(4, ctx->cfg.n_recent_blocks);
-    ctx->n_m = std::max(4, ctx->cfg.n_mid_blocks);
-    ctx->n_l = std::max(4, ctx->cfg.n_long_blocks);
-    ctx->n_d = std::max(0, ctx->cfg.n_dict_blocks);
-    ctx->n_tot = ctx->n_r + ctx->n_m + ctx->n_l + ctx->n_d;
-    ctx->r_off = 0;
-    ctx->m_off = ctx->n_r;
-    ctx->l_off = ctx->n_r + ctx->n_m;
-    ctx->d_off = ctx->n_r + ctx->n_m + ctx->n_l;
+    ctx->n_r  = std::max(4, ctx->cfg.n_recent_blocks);
+    ctx->n_m  = std::max(4, ctx->cfg.n_mid_blocks);
+    ctx->n_l  = std::max(4, ctx->cfg.n_long_blocks);
+    ctx->n_xl = std::max(0, ctx->cfg.n_xl_blocks);
+    ctx->n_d  = std::max(0, ctx->cfg.n_dict_blocks);
+    ctx->n_d_p0 = ctx->n_d / 2;
+    ctx->n_d_p1 = ctx->n_d - ctx->n_d_p0;
+    ctx->n_tot  = ctx->n_r + ctx->n_m + ctx->n_l + ctx->n_xl + ctx->n_d;
+    ctx->r_off  = 0;
+    ctx->m_off  = ctx->n_r;
+    ctx->l_off  = ctx->m_off + ctx->n_m;
+    ctx->xl_off = ctx->l_off + ctx->n_l;
+    ctx->d_off  = ctx->xl_off + ctx->n_xl;
 
     if (inv_freq && rotary_dim > 0) {
         ctx->rotary_dim = std::min(rotary_dim, ctx->Dh);
         ctx->inv_freq.assign(inv_freq, inv_freq + ctx->rotary_dim / 2);
+        ctx->inv_freq_f64.resize(ctx->inv_freq.size());
+        for (size_t j = 0; j < ctx->inv_freq.size(); ++j) {
+            ctx->inv_freq_f64[j] = static_cast<double>(ctx->inv_freq[j]);
+        }
     }
 
     size_t kv_elems = static_cast<size_t>(ctx->L_g) * ctx->Hkv * ctx->n_tot * ctx->P * ctx->Dh;
@@ -1887,9 +2447,12 @@ llama_noesis_halo_ctx * llama_noesis_halo_init(
     ctx->block_valid.assign(ctx->n_tot, 0);
     ctx->block_tier.assign(ctx->n_tot, 0);
     ctx->block_state.assign(ctx->n_tot, LLAMA_NOESIS_STATE_EMPTY);
+    ctx->block_prio.assign(ctx->n_tot, LLAMA_NOESIS_PRIO_P2_NORMAL);
     ctx->block_gen.assign(ctx->n_tot, 0U);
     ctx->block_sal.assign(ctx->n_tot, 0.0f);
     ctx->block_hits.assign(ctx->n_tot, 0U);
+    ctx->block_hits_dec.assign(ctx->n_tot, 0.0f);
+    ctx->block_last_hit_page.assign(ctx->n_tot, 0);
     ctx->block_span0.assign(ctx->n_tot, -1);
     ctx->block_span1.assign(ctx->n_tot, -1);
     ctx->block_orig_page.assign(ctx->n_tot, -1);
@@ -1906,33 +2469,32 @@ llama_noesis_halo_ctx * llama_noesis_halo_init(
     ctx->stage_r_pos.assign(ctx->P, -1);
     ctx->stage_r_tok.assign(ctx->P, -1);
     ctx->stage_r_text[0] = '\0';
+    ctx->stage_r_prio_hint = LLAMA_NOESIS_PRIO_AUTO;
 
     for (int i = 0; i < 4; ++i) {
-        ctx->stage_m[i].k.assign(st_kv, 0.0f);
-        ctx->stage_m[i].v.assign(st_kv, 0.0f);
-        ctx->stage_m[i].sem.assign(ctx->D, 0.0f);
-        ctx->stage_m[i].pos.assign(ctx->P, -1);
-        ctx->stage_m[i].mult.assign(ctx->P, 1);
-        ctx->stage_m[i].sal.assign(ctx->P, 0.0f);
-        ctx->stage_m[i].tok.assign(ctx->P, -1);
-        ctx->stage_m[i].text[0] = '\0';
-
-        ctx->stage_l[i].k.assign(st_kv, 0.0f);
-        ctx->stage_l[i].v.assign(st_kv, 0.0f);
-        ctx->stage_l[i].sem.assign(ctx->D, 0.0f);
-        ctx->stage_l[i].pos.assign(ctx->P, -1);
-        ctx->stage_l[i].mult.assign(ctx->P, 1);
-        ctx->stage_l[i].sal.assign(ctx->P, 0.0f);
-        ctx->stage_l[i].tok.assign(ctx->P, -1);
-        ctx->stage_l[i].text[0] = '\0';
+        auto init_stage = [&](llama_noesis_halo_ctx::StageBlock & sb) {
+            sb.k.assign(st_kv, 0.0f);
+            sb.v.assign(st_kv, 0.0f);
+            sb.sem.assign(ctx->D, 0.0f);
+            sb.pos.assign(ctx->P, -1);
+            sb.mult.assign(ctx->P, 1);
+            sb.sal.assign(ctx->P, 0.0f);
+            sb.tok.assign(ctx->P, -1);
+            sb.prio = LLAMA_NOESIS_PRIO_P2_NORMAL;
+            sb.text[0] = '\0';
+        };
+        init_stage(ctx->stage_m[i]);
+        init_stage(ctx->stage_l[i]);
+        init_stage(ctx->stage_xl[i]);
     }
 
-    ctx->sem_run_sum.assign(ctx->D, 0.0);
+    ctx->sem_mean.assign(ctx->D, 0.0);
     ctx->turn_topic_ema.assign(ctx->D, 0.0f);
     std::fill(std::begin(ctx->prev_turn_blocks), std::end(ctx->prev_turn_blocks), -1);
     std::fill(std::begin(ctx->prev_turn_gens), std::end(ctx->prev_turn_gens), 0U);
 
     ctx->dict.init(ctx->cfg.dict_max_keys, ctx->cfg.dict_max_postings, std::max(1, ctx->n_d));
+    ctx->sketch.init();
     ctx->n_ep = std::max(8, ctx->cfg.n_episodes);
     ctx->ep_d = ctx->D;
     ctx->ep_gist.assign(static_cast<size_t>(ctx->n_ep) * ctx->ep_d, 0.0f);
@@ -1944,6 +2506,7 @@ llama_noesis_halo_ctx * llama_noesis_halo_init(
     ctx->tmp_q_raw.assign(ctx->D, 0.0f);
     ctx->tmp_q_gist.assign(ctx->ep_d, 0.0f);
     ctx->ep_valid.assign(ctx->n_ep, 0);
+    ctx->ep_prio.assign(ctx->n_ep, LLAMA_NOESIS_PRIO_P2_NORMAL);
     ctx->ep_p0.assign(ctx->n_ep, -1);
     ctx->ep_p1.assign(ctx->n_ep, -1);
     ctx->ep_hdr_p.assign(ctx->n_ep, -1);
@@ -1980,25 +2543,35 @@ void llama_noesis_halo_reset(llama_noesis_halo_ctx * ctx) {
     if (!ctx) return;
     std::fill(ctx->block_valid.begin(), ctx->block_valid.end(), static_cast<uint8_t>(0));
     std::fill(ctx->block_state.begin(), ctx->block_state.end(), static_cast<uint8_t>(LLAMA_NOESIS_STATE_EMPTY));
+    std::fill(ctx->block_prio.begin(), ctx->block_prio.end(), static_cast<uint8_t>(LLAMA_NOESIS_PRIO_P2_NORMAL));
     std::fill(ctx->block_gen.begin(), ctx->block_gen.end(), 0U);
     std::fill(ctx->block_hits.begin(), ctx->block_hits.end(), 0U);
+    std::fill(ctx->block_hits_dec.begin(), ctx->block_hits_dec.end(), 0.0f);
+    std::fill(ctx->block_last_hit_page.begin(), ctx->block_last_hit_page.end(), 0);
     std::fill(ctx->block_text.begin(), ctx->block_text.end(), '\0');
     ctx->stage_r_len = 0;
     ctx->stage_m_len = 0;
     ctx->stage_l_len = 0;
+    ctx->stage_xl_len = 0;
     ctx->stage_r_text[0] = '\0';
+    ctx->stage_r_prio_hint = LLAMA_NOESIS_PRIO_AUTO;
     ctx->r_ptr = ctx->r_cnt = 0; ctx->last_r_blk = -1;
     ctx->m_ptr = ctx->m_cnt = 0; ctx->last_m_blk = -1;
-    ctx->l_cnt = ctx->d_cnt = 0;
+    ctx->l_ptr = ctx->l_cnt = 0; ctx->last_l_blk = -1;
+    ctx->xl_cnt = ctx->d_cnt = ctx->d_p0_cnt = ctx->d_p1_cnt = 0;
     ctx->committed_evicted_tokens = 0;
     ctx->sealed_pages_total = 0;
-    ctx->hnorm_sum = ctx->knorm_sum = 0.0;
+    ctx->p0_pages_total = ctx->p1_pages_total = ctx->p3_pages_total = 0;
+    ctx->n_eff_pages = 0.0;
+    ctx->hnorm_mean = ctx->knorm_mean = 0.0;
     ctx->norm_cnt = 0;
-    std::fill(ctx->sem_run_sum.begin(), ctx->sem_run_sum.end(), 0.0);
+    std::fill(ctx->sem_mean.begin(), ctx->sem_mean.end(), 0.0);
     ctx->sem_seen_total = 0;
     ctx->dict.reset();
+    ctx->sketch.reset();
     ctx->ep_cur = -1; ctx->ep_ptr = 0; ctx->ep_cnt = 0; ctx->ep_created_total = 0;
     std::fill(ctx->ep_valid.begin(), ctx->ep_valid.end(), static_cast<uint8_t>(0));
+    std::fill(ctx->ep_prio.begin(), ctx->ep_prio.end(), static_cast<uint8_t>(LLAMA_NOESIS_PRIO_P2_NORMAL));
     std::fill(ctx->ep_p0.begin(), ctx->ep_p0.end(), -1);
     std::fill(ctx->ep_p1.begin(), ctx->ep_p1.end(), -1);
     std::fill(ctx->ep_hdr_p.begin(), ctx->ep_hdr_p.end(), -1);
@@ -2009,7 +2582,35 @@ void llama_noesis_halo_reset(llama_noesis_halo_ctx * ctx) {
     llama_noesis_halo_reset_turn_state(ctx);
 }
 
-void llama_noesis_halo_ingest_evicted(
+void llama_noesis_halo_set_rope_freq_base(
+        llama_noesis_halo_ctx * ctx,
+        double freq_base) {
+    if (!ctx || freq_base <= 0.0 || ctx->rotary_dim <= 0) return;
+    ctx->rope_freq_base = freq_base;
+    const int32_t half = ctx->rotary_dim / 2;
+    const double log2_theta_scale = -2.0 * std::log2(freq_base) / static_cast<double>(ctx->rotary_dim);
+    ctx->inv_freq_f64.resize(static_cast<size_t>(half));
+    ctx->inv_freq.resize(static_cast<size_t>(half));
+    for (int32_t j = 0; j < half; ++j) {
+        double f = std::exp2(static_cast<double>(j) * log2_theta_scale);
+        ctx->inv_freq_f64[j] = f;
+        ctx->inv_freq[j] = static_cast<float>(f);
+    }
+}
+
+void llama_noesis_halo_rotate_k_f32(
+        const llama_noesis_halo_ctx * ctx,
+        float * k,
+        int32_t n_slots,
+        int64_t delta_pos) {
+    if (!ctx || !k || n_slots <= 0 || delta_pos == 0 || ctx->inv_freq_f64.empty() || ctx->rotary_dim <= 0) return;
+    for (int32_t s = 0; s < n_slots; ++s) {
+        rotate_key_fp64(k + static_cast<size_t>(s) * ctx->Dh, ctx->Dh, ctx->rotary_dim,
+                        ctx->inv_freq_f64.data(), delta_pos, ctx->cfg.rope_interleaved);
+    }
+}
+
+void llama_noesis_halo_ingest_evicted_ex(
         llama_noesis_halo_ctx * ctx,
         const float * k_ev,
         const float * v_ev,
@@ -2017,29 +2618,44 @@ void llama_noesis_halo_ingest_evicted(
         const int32_t * tok_ids,
         int32_t n_ev,
         int64_t start_pos,
-        const char * utf8_text) {
+        const char * utf8_text,
+        uint8_t priority_hint) {
     if (!ctx || n_ev <= 0) return;
     const int32_t P = ctx->P, Dh = ctx->Dh, D = ctx->D, L_g = ctx->L_g, Hkv = ctx->Hkv;
 
-    if (utf8_text && utf8_text[0] != '\0') {
+    if (priority_hint <= LLAMA_NOESIS_PRIO_P3_CASUAL) {
+        if (ctx->stage_r_prio_hint == LLAMA_NOESIS_PRIO_AUTO || priority_hint < ctx->stage_r_prio_hint) {
+            ctx->stage_r_prio_hint = priority_hint;
+        }
+    }
+
+    const size_t utf8_len = (utf8_text && utf8_text[0] != '\0') ? std::strlen(utf8_text) : 0;
+    const bool single_page_call = (ctx->stage_r_len + n_ev <= P);
+    if (utf8_len > 0 && single_page_call) {
         size_t cur_l = std::strlen(ctx->stage_r_text);
         if (cur_l + 2 < static_cast<size_t>(kTextCapPerBlock)) {
             if (cur_l > 0) { ctx->stage_r_text[cur_l++] = ' '; ctx->stage_r_text[cur_l] = '\0'; }
             std::strncat(ctx->stage_r_text, utf8_text, static_cast<size_t>(kTextCapPerBlock - 1) - cur_l);
         }
     }
+    int32_t page_span_start = 0;
+
+    const int64_t ema_warm = static_cast<int64_t>(std::max(1, ctx->cfg.ema_warmup_tokens));
+    const double ema_alpha_floor = 1.0 / static_cast<double>(ema_warm);
 
     for (int32_t i = 0; i < n_ev; ++i) {
-        // Compute causal-centered hidden + norms (float64 running sum!)
+        // Compute causal-centered hidden + norms (Welford <= ema_warmup_tokens, stationary EMA beyond -> zero fossilization!)
         const float * hi = h_ev + static_cast<size_t>(i) * D;
         ctx->sem_seen_total++;
-        double inv_cnt = 1.0 / static_cast<double>(ctx->sem_seen_total);
+        const double alpha_s = (ctx->sem_seen_total <= ema_warm)
+            ? (1.0 / static_cast<double>(ctx->sem_seen_total))
+            : ema_alpha_floor;
         double h_sq = 0.0;
         int32_t si = ctx->stage_r_len;
         float * hd = ctx->stage_r_h.data() + static_cast<size_t>(si) * D;
         for (int32_t d = 0; d < D; ++d) {
-            ctx->sem_run_sum[d] += static_cast<double>(hi[d]);
-            float cen = hi[d] - static_cast<float>(ctx->sem_run_sum[d] * inv_cnt);
+            ctx->sem_mean[d] += alpha_s * (static_cast<double>(hi[d]) - ctx->sem_mean[d]);
+            float cen = hi[d] - static_cast<float>(ctx->sem_mean[d]);
             hd[d] = cen;
             h_sq += static_cast<double>(cen) * static_cast<double>(cen);
         }
@@ -2062,9 +2678,12 @@ void llama_noesis_halo_ingest_evicted(
             }
         }
         double k_nrm = k_nrm_sum / static_cast<double>(L_g * Hkv);
-        ctx->hnorm_sum += h_nrm;
-        ctx->knorm_sum += k_nrm;
         ctx->norm_cnt++;
+        const double alpha_n = (ctx->norm_cnt <= ema_warm)
+            ? (1.0 / static_cast<double>(ctx->norm_cnt))
+            : ema_alpha_floor;
+        ctx->hnorm_mean += alpha_n * (h_nrm - ctx->hnorm_mean);
+        ctx->knorm_mean += alpha_n * (k_nrm - ctx->knorm_mean);
 
         ctx->stage_r_hnorm[si] = static_cast<float>(h_nrm);
         ctx->stage_r_knorm[si] = static_cast<float>(k_nrm);
@@ -2074,10 +2693,39 @@ void llama_noesis_halo_ingest_evicted(
         ctx->committed_evicted_tokens++;
 
         if (ctx->stage_r_len == P) {
+            if (utf8_len > 0 && !single_page_call) {
+                size_t b0 = (static_cast<size_t>(page_span_start) * utf8_len) / static_cast<size_t>(n_ev);
+                size_t b1 = (static_cast<size_t>(i + 1) * utf8_len) / static_cast<size_t>(n_ev);
+                while (b0 < utf8_len && (static_cast<unsigned char>(utf8_text[b0]) & 0xC0) == 0x80) b0++;
+                while (b1 < utf8_len && (static_cast<unsigned char>(utf8_text[b1]) & 0xC0) == 0x80) b1++;
+                if (b1 > b0) {
+                    size_t cur_l = std::strlen(ctx->stage_r_text);
+                    if (cur_l + 2 < static_cast<size_t>(kTextCapPerBlock)) {
+                        if (cur_l > 0) { ctx->stage_r_text[cur_l++] = ' '; ctx->stage_r_text[cur_l] = '\0'; }
+                        size_t take = std::min(b1 - b0, static_cast<size_t>(kTextCapPerBlock - 1) - cur_l);
+                        std::memcpy(ctx->stage_r_text + cur_l, utf8_text + b0, take);
+                        ctx->stage_r_text[cur_l + take] = '\0';
+                    }
+                }
+                page_span_start = i + 1;
+            }
             ctx->seal_stage_r_page();
             ctx->stage_r_len = 0;
         }
     }
+}
+
+void llama_noesis_halo_ingest_evicted(
+        llama_noesis_halo_ctx * ctx,
+        const float * k_ev,
+        const float * v_ev,
+        const float * h_ev,
+        const int32_t * tok_ids,
+        int32_t n_ev,
+        int64_t start_pos,
+        const char * utf8_text) {
+    llama_noesis_halo_ingest_evicted_ex(
+        ctx, k_ev, v_ev, h_ev, tok_ids, n_ev, start_pos, utf8_text, LLAMA_NOESIS_PRIO_AUTO);
 }
 
 void llama_noesis_halo_route_turn(
@@ -2115,13 +2763,14 @@ void llama_noesis_halo_route_turn(
     bool is_followup = (!has_code_id) && !q_txt.empty() && has_anaphora_followup(q_txt);
     bool hist_q = is_history_query(q_txt);
     float eff_beta_sup = hist_q ? 0.0f : ctx->cfg.beta_superseded;
-    float N_pages = static_cast<float>(std::max<int64_t>(1, ctx->sealed_pages_total));
+    float N_pages = static_cast<float>(std::max(1.0, ctx->n_eff_pages));
 
     auto tier_rank_pref = [](uint8_t t) -> int {
-        if (t == LLAMA_NOESIS_TIER_D) return 0;
-        if (t == LLAMA_NOESIS_TIER_R) return 1;
-        if (t == LLAMA_NOESIS_TIER_M) return 2;
-        return 3;
+        if (t == LLAMA_NOESIS_TIER_D)  return 0;
+        if (t == LLAMA_NOESIS_TIER_R)  return 1;
+        if (t == LLAMA_NOESIS_TIER_M)  return 2;
+        if (t == LLAMA_NOESIS_TIER_L)  return 3;
+        return 4;
     };
     std::unordered_map<int64_t, int32_t> elig_page_to_blk;
     elig_page_to_blk.reserve(elig.size() * 2 + 16);
@@ -2281,10 +2930,9 @@ void llama_noesis_halo_route_turn(
     }
 
     if (query_hidden && ctx->sem_seen_total > 0) {
-        double inv_tot = 1.0 / static_cast<double>(ctx->sem_seen_total);
         float nrm = 1e-12f;
         for (int32_t d = 0; d < ctx->D; ++d) {
-            float v = query_hidden[d] - static_cast<float>(ctx->sem_run_sum[d] * inv_tot);
+            float v = query_hidden[d] - static_cast<float>(ctx->sem_mean[d]);
             ctx->tmp_q_raw[d] = v;
             ctx->tmp_q_cen[d] = v;
             nrm += v * v;
@@ -2517,13 +3165,14 @@ void llama_noesis_halo_route_turn(
         if (pool.size() < 36 && in_pool.insert(b).second) pool.push_back(b);
     }
 
-    // Deduplicate Tier-D vs Tier-R/M/L (prefer finer verbatim Tier-D!)
+    // Deduplicate Tier-D vs Tier-R/M/L/XL (prefer finer verbatim Tier-D!)
     std::unordered_set<int64_t> covered_pages;
     auto tier_rank = [](uint8_t t) -> int {
-        if (t == LLAMA_NOESIS_TIER_D) return 0;
-        if (t == LLAMA_NOESIS_TIER_R) return 1;
-        if (t == LLAMA_NOESIS_TIER_M) return 2;
-        return 3;
+        if (t == LLAMA_NOESIS_TIER_D)  return 0;
+        if (t == LLAMA_NOESIS_TIER_R)  return 1;
+        if (t == LLAMA_NOESIS_TIER_M)  return 2;
+        if (t == LLAMA_NOESIS_TIER_L)  return 3;
+        return 4;
     };
     std::sort(pool.begin(), pool.end(), [&](int32_t a, int32_t b) {
         int ta = tier_rank(ctx->block_tier[a]), tb = tier_rank(ctx->block_tier[b]);
@@ -2583,7 +3232,14 @@ void llama_noesis_halo_route_turn(
         if (sr > max_raw) max_raw = sr;
         float pen_id  = alpha_eff * (1.0f - mid_map[b]);
         float pen_sup = (ctx->block_state[b] == LLAMA_NOESIS_STATE_SUPERSEDED) ? eff_beta_sup : 0.0f;
-        float a = sr - pen_id - pen_sup;
+        float prio_adj = 0.0f;
+        if (ctx->cfg.enable_priority_decay) {
+            uint8_t bp = ctx->block_prio[b];
+            if (bp == LLAMA_NOESIS_PRIO_P0_USER) prio_adj = 0.04f;
+            else if (bp == LLAMA_NOESIS_PRIO_P1_TERM) prio_adj = 0.02f;
+            else if (bp == LLAMA_NOESIS_PRIO_P3_CASUAL) prio_adj = -0.08f;
+        }
+        float a = sr + prio_adj - pen_id - pen_sup;
         adj_sc[b] = a;
         ranked.emplace_back(b, a);
     }
@@ -2629,10 +3285,34 @@ void llama_noesis_halo_route_turn(
         std::string wt_top = win_txt_cache.count(top_b) ? win_txt_cache[top_b] : decode_window_text(top_b);
         float top_m_id = mid_map.count(top_b) ? mid_map[top_b] : 1.0f;
         bool has_absent_code = false;
-        for (const auto & qi : q_ids) {
-            if (qi.spec >= 1.25f && qi.norm.size() >= 4 && identifier_match_ratio({qi}, wt_top) == 0.0f) {
-                ctx->dict.query_postings(hash_str_key(qi.norm, 2), ctx->block_gen.data(), ctx->block_state.data(), posts);
-                if (posts.empty()) { has_absent_code = true; break; }
+        {
+            // Scope absent-code check to the final question/paragraph (<=384 bytes, preferring
+            // text after the last "\n\n" when >=24 bytes) so live-window filler before the
+            // actual question never poisons abstention. Abstain only if NO code/proper entity
+            // in that tail matches top_b or the archive dictionary.
+            std::string q_tail = (q_txt.size() > 384) ? q_txt.substr(q_txt.size() - 384) : q_txt;
+            size_t para_pos = q_tail.rfind("\n\n");
+            if (para_pos != std::string::npos && q_tail.size() - (para_pos + 2) >= 24) {
+                q_tail = q_tail.substr(para_pos + 2);
+            }
+            auto tail_ids = extract_identifiers(q_tail, true);
+            int32_t code_q_total = 0;
+            int32_t code_q_present = 0;
+            for (const auto & qi : tail_ids) {
+                if (qi.spec >= 1.25f && qi.norm.size() >= 4) {
+                    code_q_total++;
+                    if (identifier_match_ratio({qi}, wt_top) > 0.0f) {
+                        code_q_present++;
+                        continue;
+                    }
+                    ctx->dict.query_postings(hash_str_key(qi.norm, 2), ctx->block_gen.data(), ctx->block_state.data(), posts);
+                    if (!posts.empty()) {
+                        code_q_present++;
+                    }
+                }
+            }
+            if (code_q_total > 0 && code_q_present == 0 && top_m_id == 0.0f) {
+                has_absent_code = true;
             }
         }
         bool has_titled_conflict = false;
@@ -2852,7 +3532,7 @@ void llama_noesis_halo_route_turn(
     }
 
     for (int32_t b : selected) {
-        if (ctx->block_hits[b] < 0x7FFFFFFFU) ctx->block_hits[b]++;
+        ctx->record_block_hit(b, ctx->sealed_pages_total);
     }
 
     // Update fixed O(1) per-turn continuity EMA
@@ -2910,13 +3590,14 @@ void llama_noesis_halo_route_turn(
     ctx->last_route_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
 }
 
-int32_t llama_noesis_halo_gather_blocks_kv(
+int32_t llama_noesis_halo_gather_blocks_kv_epoch(
         const llama_noesis_halo_ctx * ctx,
         int32_t layer_idx,
         int32_t head_idx,
         const int32_t * block_ids,
         int32_t n_blocks,
-        int64_t t0,
+        int64_t t0_logical,
+        int64_t pos_epoch_offset,
         int32_t max_slots,
         float * out_k,
         float * out_v,
@@ -2924,6 +3605,8 @@ int32_t llama_noesis_halo_gather_blocks_kv(
         int64_t * out_pos) {
     if (!ctx || !block_ids || n_blocks <= 0 || max_slots <= 0) return 0;
     const int32_t P = ctx->P, Dh = ctx->Dh;
+    const int32_t eff_sink = llama_noesis_halo_effective_sink_size(&ctx->cfg);
+    const int64_t t0_phys = t0_logical - pos_epoch_offset;
     struct SlotRef { int32_t b; int32_t s; int64_t pos; };
     std::vector<SlotRef> refs;
     refs.reserve(std::min(max_slots, n_blocks * P));
@@ -2951,15 +3634,42 @@ int32_t llama_noesis_halo_gather_blocks_kv(
             vd[d] = static_cast<float>(vq[d]) * vsc + vz;
         }
         if (out_log_m) out_log_m[i] = ctx->slot_log_m[static_cast<size_t>(b) * P + s];
-        if (out_pos)   out_pos[i]   = refs[i].pos;
 
-        // Span-aware far-field RoPE rephasing when beyond threshold
-        if (ctx->cfg.rephase_recall_beyond > 0 && !ctx->inv_freq.empty() && (t0 - refs[i].pos) > ctx->cfg.rephase_recall_beyond) {
-            int64_t target_virt = std::max<int64_t>(ctx->cfg.sink_size, t0 - ctx->cfg.window_size - (n_out - i));
-            rotate_key_fp32(kd, Dh, ctx->rotary_dim, ctx->inv_freq.data(), static_cast<float>(target_virt - refs[i].pos), ctx->cfg.rope_interleaved);
+        int64_t p_log = refs[i].pos;
+        int64_t p_phys = p_log - pos_epoch_offset;
+        const bool need_rephase = (ctx->cfg.rephase_recall_beyond > 0 && (t0_logical - p_log) > ctx->cfg.rephase_recall_beyond)
+                               || (p_phys < static_cast<int64_t>(eff_sink));
+        int64_t target_phys = need_rephase
+            ? std::max<int64_t>(eff_sink, t0_phys - ctx->cfg.window_size - (n_out - i))
+            : p_phys;
+        if (!ctx->inv_freq_f64.empty()) {
+            int64_t delta_pos = target_phys - p_log;
+            if (delta_pos != 0) {
+                rotate_key_fp64(kd, Dh, ctx->rotary_dim, ctx->inv_freq_f64.data(), delta_pos, ctx->cfg.rope_interleaved);
+            }
+        }
+        if (out_pos) {
+            out_pos[i] = (pos_epoch_offset == 0 && !need_rephase) ? p_log : target_phys;
         }
     }
     return n_out;
+}
+
+int32_t llama_noesis_halo_gather_blocks_kv(
+        const llama_noesis_halo_ctx * ctx,
+        int32_t layer_idx,
+        int32_t head_idx,
+        const int32_t * block_ids,
+        int32_t n_blocks,
+        int64_t t0,
+        int32_t max_slots,
+        float * out_k,
+        float * out_v,
+        float * out_log_m,
+        int64_t * out_pos) {
+    return llama_noesis_halo_gather_blocks_kv_epoch(
+        ctx, layer_idx, head_idx, block_ids, n_blocks, t0, 0, max_slots,
+        out_k, out_v, out_log_m, out_pos);
 }
 
 void llama_noesis_halo_inject_log_mult_mask_f32(
@@ -3029,6 +3739,12 @@ llama_noesis_halo_metrics llama_noesis_halo_get_metrics(const llama_noesis_halo_
     m.m_cnt = ctx->m_cnt;
     m.l_cnt = ctx->l_cnt;
     m.d_cnt = ctx->d_cnt;
+    m.xl_cnt = ctx->xl_cnt;
+    m.d_p0_cnt = ctx->d_p0_cnt;
+    m.d_p1_cnt = ctx->d_p1_cnt;
+    m.p0_pages_total = ctx->p0_pages_total;
+    m.p1_pages_total = ctx->p1_pages_total;
+    m.p3_pages_total = ctx->p3_pages_total;
     m.turn_idx = ctx->turn_idx;
     m.last_route_ms = ctx->last_route_ms;
     m.last_regime = ctx->last_regime;
@@ -3299,15 +4015,24 @@ int32_t llama_noesis_halo_project_gist(
 
 bool llama_noesis_halo_verify_invariants(const llama_noesis_halo_ctx * ctx) {
     if (!ctx) return false;
+    if (!std::isfinite(ctx->hnorm_mean) || !std::isfinite(ctx->knorm_mean) || !std::isfinite(ctx->n_eff_pages)) {
+        return false;
+    }
+    for (int32_t d = 0; d < ctx->D; ++d) {
+        if (!std::isfinite(ctx->sem_mean[d])) return false;
+    }
     for (int32_t b = 0; b < ctx->n_tot; ++b) {
         if (!ctx->block_valid[b]) continue;
-        int32_t expected_m = (ctx->block_tier[b] == LLAMA_NOESIS_TIER_R || ctx->block_tier[b] == LLAMA_NOESIS_TIER_D)
-            ? ctx->P
-            : ((ctx->block_tier[b] == LLAMA_NOESIS_TIER_M) ? (4 * ctx->P) : (16 * ctx->P));
+        if (!std::isfinite(ctx->block_sal[b]) || !std::isfinite(ctx->block_hits_dec[b])) return false;
+        int32_t expected_m = ctx->P;
+        if (ctx->block_tier[b] == LLAMA_NOESIS_TIER_M)       expected_m = 4 * ctx->P;
+        else if (ctx->block_tier[b] == LLAMA_NOESIS_TIER_L)  expected_m = 16 * ctx->P;
+        else if (ctx->block_tier[b] == LLAMA_NOESIS_TIER_XL) expected_m = 64 * ctx->P;
         int32_t sum_m = 0;
         for (int32_t s = 0; s < ctx->P; ++s) {
-            int32_t m = ctx->slot_mult[static_cast<size_t>(b) * ctx->P + s];
-            if (m < 1) return false;
+            size_t si = static_cast<size_t>(b) * ctx->P + s;
+            int32_t m = ctx->slot_mult[si];
+            if (m < 1 || !std::isfinite(ctx->slot_log_m[si])) return false;
             sum_m += m;
         }
         if (sum_m != expected_m) return false;

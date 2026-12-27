@@ -2571,6 +2571,10 @@ const slot_info_vec_t *   sinfos_in) {
             (*sinfos_out)[s] = sinfo;
         }
     }
+
+    if (halo_on_clear) {
+        halo_on_clear();
+    }
 }
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
@@ -3335,7 +3339,11 @@ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32
 // Noesis-Halo v2 O(1) Global KV integration hooks
 //
 
-void llama_kv_cache::halo_enable(halo_clear_cb on_clear, halo_seq_rm_cb on_seq_rm) {
+void llama_kv_cache::halo_enable(
+        halo_clear_cb  on_clear,
+        halo_seq_rm_cb on_seq_rm,
+        halo_epoch_cb  on_epoch_offset,
+        int32_t        sink_size) {
     v_cell_log_m.resize(n_stream);
     v_cell_is_recall.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -3343,8 +3351,10 @@ void llama_kv_cache::halo_enable(halo_clear_cb on_clear, halo_seq_rm_cb on_seq_r
         v_cell_log_m[s].assign(sz, 0.0f);
         v_cell_is_recall[s].assign(sz, 0);
     }
-    halo_on_clear  = std::move(on_clear);
-    halo_on_seq_rm = std::move(on_seq_rm);
+    halo_on_clear        = std::move(on_clear);
+    halo_on_seq_rm       = std::move(on_seq_rm);
+    halo_on_epoch_offset = std::move(on_epoch_offset);
+    halo_sink_size       = sink_size;
 }
 
 void llama_kv_cache::halo_collect_active_cells(
