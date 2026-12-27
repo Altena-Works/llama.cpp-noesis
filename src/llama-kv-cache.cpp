@@ -425,12 +425,22 @@ void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
+        if (s < v_cell_log_m.size()) {
+            std::fill(v_cell_log_m[s].begin(), v_cell_log_m[s].end(), 0.0f);
+        }
+        if (s < v_cell_is_recall.size()) {
+            std::fill(v_cell_is_recall[s].begin(), v_cell_is_recall[s].end(), uint8_t(0));
+        }
     }
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
+    }
+
+    if (halo_on_clear) {
+        halo_on_clear();
     }
 }
 
@@ -452,10 +462,20 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     }
 
     if (seq_id >= 0) {
-        auto & cells = v_cells[seq_to_stream[seq_id]];
-        auto & head  = v_heads[seq_to_stream[seq_id]];
+        const uint32_t strm = seq_to_stream[seq_id];
+        auto & cells = v_cells[strm];
+        auto & head  = v_heads[strm];
 
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
+
+        if (strm < v_cell_log_m.size()) {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (cells.is_empty(i)) {
+                    v_cell_log_m[strm][i]     = 0.0f;
+                    v_cell_is_recall[strm][i] = 0;
+                }
+            }
+        }
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
@@ -475,6 +495,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 }
 
                 cells.rm(i);
+                if (s < v_cell_log_m.size()) {
+                    v_cell_log_m[s][i]     = 0.0f;
+                    v_cell_is_recall[s][i] = 0;
+                }
 
                 if (new_head == cells.size()) {
                     new_head = i;
@@ -486,6 +510,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+    }
+
+    if (halo_on_seq_rm) {
+        halo_on_seq_rm(seq_id, p0, p1);
     }
 
     return true;
@@ -1711,6 +1739,9 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // optional per-stream +log(m_r) additive bias for Noesis-Halo v2 recall cells (nullptr when disabled)
+    const std::vector<std::vector<float>> * v_cell_log_m;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1760,7 +1791,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
-            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const uint32_t strm  = seq_to_stream[seq_id];
+            const auto & cells   = v_cells.at(strm);
+            const auto * log_m_v = (args.v_cell_log_m && strm < args.v_cell_log_m->size())
+                ? &(*args.v_cell_log_m)[strm]
+                : nullptr;
 
             // shared mask rows: every query of the sequence uses the row of its first token
             const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
@@ -1868,6 +1903,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 if (alibi) {
                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                } else if (log_m_v && (*log_m_v)[j] != 0.0f) {
+                    data[idst + c] = llama_cast<T>((*log_m_v)[j]);
                 } else {
                     data[idst + c] = mask_keep;
                 }
@@ -1978,6 +2015,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.v_cell_log_m     =*/ v_cell_log_m.empty() ? nullptr : &v_cell_log_m,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -3291,4 +3329,303 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+//
+// Noesis-Halo v2 O(1) Global KV integration hooks
+//
+
+void llama_kv_cache::halo_enable(halo_clear_cb on_clear, halo_seq_rm_cb on_seq_rm) {
+    v_cell_log_m.resize(n_stream);
+    v_cell_is_recall.resize(n_stream);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const uint32_t sz = v_cells[s].size();
+        v_cell_log_m[s].assign(sz, 0.0f);
+        v_cell_is_recall[s].assign(sz, 0);
+    }
+    halo_on_clear  = std::move(on_clear);
+    halo_on_seq_rm = std::move(on_seq_rm);
+}
+
+void llama_kv_cache::halo_collect_active_cells(
+        llama_seq_id seq_id,
+        std::vector<std::pair<llama_pos, uint32_t>> & out) const {
+    out.clear();
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+    const bool has_recall = strm < v_cell_is_recall.size();
+    const auto & sp = cells.seq_pos_get(seq_id);
+    out.reserve(sp.size());
+    for (const auto & kvp : sp) {
+        const uint32_t cell_idx = kvp.second;
+        if (has_recall && v_cell_is_recall[strm][cell_idx]) {
+            continue;
+        }
+        out.push_back(kvp);
+    }
+}
+
+void llama_kv_cache::halo_clear_recall_cells(llama_seq_id seq_id) {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    if (strm >= v_cell_is_recall.size()) {
+        return;
+    }
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
+    auto & rec   = v_cell_is_recall[strm];
+    auto & logm  = v_cell_log_m[strm];
+
+    uint32_t new_head = cells.size();
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!rec[i] || cells.is_empty(i)) {
+            continue;
+        }
+        if (cells.seq_has(i, seq_id)) {
+            if (cells.seq_rm(i, seq_id)) {
+                rec[i]  = 0;
+                logm[i] = 0.0f;
+                if (new_head == cells.size()) {
+                    new_head = i;
+                }
+            }
+        }
+    }
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+}
+
+void llama_kv_cache::halo_evict_cells(llama_seq_id seq_id, const std::vector<uint32_t> & cell_idxs) {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || cell_idxs.empty()) {
+        return;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
+    const bool has_meta = strm < v_cell_log_m.size();
+
+    uint32_t new_head = cells.size();
+    for (uint32_t idx : cell_idxs) {
+        if (idx >= cells.size() || cells.is_empty(idx) || !cells.seq_has(idx, seq_id)) {
+            continue;
+        }
+        if (cells.seq_rm(idx, seq_id)) {
+            if (has_meta) {
+                v_cell_log_m[strm][idx]     = 0.0f;
+                v_cell_is_recall[strm][idx] = 0;
+            }
+            if (idx < new_head) {
+                new_head = idx;
+            }
+        }
+    }
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+}
+
+uint32_t llama_kv_cache::halo_free_cell_count(llama_seq_id seq_id) const {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    return cells.size() - cells.get_used();
+}
+
+static void halo_convert_to_f32(ggml_type type, const void * src, float * dst, int64_t n) {
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) n * sizeof(float));
+        return;
+    }
+    const auto * traits = ggml_get_type_traits(type);
+    GGML_ASSERT(traits && traits->to_float != nullptr);
+    traits->to_float(src, dst, n);
+}
+
+static void halo_convert_from_f32(ggml_type type, const float * src, void * dst, int64_t n) {
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) n * sizeof(float));
+        return;
+    }
+    const auto * traits = ggml_get_type_traits(type);
+    GGML_ASSERT(traits && traits->from_float_ref != nullptr);
+    traits->from_float_ref(src, dst, n);
+}
+
+bool llama_kv_cache::halo_read_cells_f32(
+        llama_seq_id seq_id,
+        const std::vector<uint32_t> & cell_idxs,
+        float * out_k,
+        float * out_v) const {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || cell_idxs.empty() || layers.empty()) {
+        return false;
+    }
+    const uint32_t strm    = seq_to_stream[seq_id];
+    const uint32_t kv_size = v_cells[strm].size();
+    const size_t   n_cells = cell_idxs.size();
+    const size_t   n_lay   = layers.size();
+
+    const uint32_t il0 = layers[0].il;
+    const int32_t  hkv = (int32_t) hparams.n_head_kv(il0);
+    const int32_t  dh  = (int32_t) hparams.n_embd_head_k(il0);
+    if (hkv <= 0 || dh <= 0 || dh != (int32_t) hparams.n_embd_head_v(il0)) {
+        return false;
+    }
+
+    const int64_t n_embd_gqa = (int64_t) hkv * dh;
+    std::vector<uint8_t> raw_buf;
+    std::vector<float>   row_f32((size_t) n_embd_gqa);
+
+    for (size_t li = 0; li < n_lay; ++li) {
+        const auto & layer = layers[li];
+        const auto * k = layer.k_stream[strm];
+        const auto * v = layer.v_stream[strm];
+        if (!k || !v) {
+            return false;
+        }
+
+        const size_t k_row_bytes = ggml_row_size(k->type, n_embd_gqa);
+        raw_buf.resize(k_row_bytes);
+
+        for (size_t ci = 0; ci < n_cells; ++ci) {
+            const uint32_t cell = cell_idxs[ci];
+            ggml_backend_tensor_get(k, raw_buf.data(), (size_t) cell * k_row_bytes, k_row_bytes);
+            halo_convert_to_f32(k->type, raw_buf.data(), row_f32.data(), n_embd_gqa);
+            for (int32_t h = 0; h < hkv; ++h) {
+                float * dst = out_k + (((li * (size_t) hkv + (size_t) h) * n_cells + ci) * (size_t) dh);
+                std::memcpy(dst, row_f32.data() + (size_t) h * (size_t) dh, (size_t) dh * sizeof(float));
+            }
+        }
+
+        if (!v_trans) {
+            const size_t v_row_bytes = ggml_row_size(v->type, n_embd_gqa);
+            raw_buf.resize(v_row_bytes);
+            for (size_t ci = 0; ci < n_cells; ++ci) {
+                const uint32_t cell = cell_idxs[ci];
+                ggml_backend_tensor_get(v, raw_buf.data(), (size_t) cell * v_row_bytes, v_row_bytes);
+                halo_convert_to_f32(v->type, raw_buf.data(), row_f32.data(), n_embd_gqa);
+                for (int32_t h = 0; h < hkv; ++h) {
+                    float * dst = out_v + (((li * (size_t) hkv + (size_t) h) * n_cells + ci) * (size_t) dh);
+                    std::memcpy(dst, row_f32.data() + (size_t) h * (size_t) dh, (size_t) dh * sizeof(float));
+                }
+            }
+        } else {
+            const size_t v_el_bytes = ggml_type_size(v->type);
+            raw_buf.resize((size_t) kv_size * v_el_bytes);
+            std::vector<float> col_f32(kv_size);
+            for (int64_t j = 0; j < n_embd_gqa; ++j) {
+                const int32_t h = (int32_t) (j / dh);
+                const int32_t d = (int32_t) (j % dh);
+                ggml_backend_tensor_get(v, raw_buf.data(), (size_t) (j * kv_size) * v_el_bytes, (size_t) kv_size * v_el_bytes);
+                halo_convert_to_f32(v->type, raw_buf.data(), col_f32.data(), kv_size);
+                for (size_t ci = 0; ci < n_cells; ++ci) {
+                    const uint32_t cell = cell_idxs[ci];
+                    out_v[(((li * (size_t) hkv + (size_t) h) * n_cells + ci) * (size_t) dh) + (size_t) d] = col_f32[cell];
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+int32_t llama_kv_cache::halo_write_recall_cells_f32(
+        llama_seq_id seq_id,
+        int32_t n_slots,
+        const float * k_f32,
+        const float * v_f32,
+        const float * log_m,
+        const llama_pos * pos_arr) {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || n_slots <= 0 || layers.empty()) {
+        return 0;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    if (strm >= v_cell_log_m.size()) {
+        return 0;
+    }
+
+    auto & cells = v_cells[strm];
+    const uint32_t kv_size = cells.size();
+
+    std::vector<uint32_t> dst_cells;
+    dst_cells.reserve((size_t) n_slots);
+    for (uint32_t i = 0; i < kv_size && (int32_t) dst_cells.size() < n_slots; ++i) {
+        if (cells.is_empty(i)) {
+            dst_cells.push_back(i);
+        }
+    }
+    const int32_t n_write = (int32_t) dst_cells.size();
+    if (n_write <= 0) {
+        return 0;
+    }
+
+    const uint32_t il0 = layers[0].il;
+    const int32_t  hkv = (int32_t) hparams.n_head_kv(il0);
+    const int32_t  dh  = (int32_t) hparams.n_embd_head_k(il0);
+    const int64_t  n_embd_gqa = (int64_t) hkv * dh;
+    const size_t   n_lay = layers.size();
+
+    std::vector<uint8_t> raw_buf;
+    std::vector<float>   row_f32((size_t) n_embd_gqa);
+
+    for (size_t li = 0; li < n_lay; ++li) {
+        const auto & layer = layers[li];
+        auto * k = layer.k_stream[strm];
+        auto * v = layer.v_stream[strm];
+        if (!k || !v) {
+            return 0;
+        }
+
+        const size_t k_row_bytes = ggml_row_size(k->type, n_embd_gqa);
+        raw_buf.resize(k_row_bytes);
+        for (int32_t r = 0; r < n_write; ++r) {
+            for (int32_t h = 0; h < hkv; ++h) {
+                const float * src = k_f32 + (((li * (size_t) hkv + (size_t) h) * (size_t) n_slots + (size_t) r) * (size_t) dh);
+                std::memcpy(row_f32.data() + (size_t) h * (size_t) dh, src, (size_t) dh * sizeof(float));
+            }
+            halo_convert_from_f32(k->type, row_f32.data(), raw_buf.data(), n_embd_gqa);
+            ggml_backend_tensor_set(k, raw_buf.data(), (size_t) dst_cells[r] * k_row_bytes, k_row_bytes);
+        }
+
+        if (!v_trans) {
+            const size_t v_row_bytes = ggml_row_size(v->type, n_embd_gqa);
+            raw_buf.resize(v_row_bytes);
+            for (int32_t r = 0; r < n_write; ++r) {
+                for (int32_t h = 0; h < hkv; ++h) {
+                    const float * src = v_f32 + (((li * (size_t) hkv + (size_t) h) * (size_t) n_slots + (size_t) r) * (size_t) dh);
+                    std::memcpy(row_f32.data() + (size_t) h * (size_t) dh, src, (size_t) dh * sizeof(float));
+                }
+                halo_convert_from_f32(v->type, row_f32.data(), raw_buf.data(), n_embd_gqa);
+                ggml_backend_tensor_set(v, raw_buf.data(), (size_t) dst_cells[r] * v_row_bytes, v_row_bytes);
+            }
+        } else {
+            const size_t v_el_bytes = ggml_type_size(v->type);
+            raw_buf.resize(v_el_bytes);
+            for (int64_t j = 0; j < n_embd_gqa; ++j) {
+                const int32_t h = (int32_t) (j / dh);
+                const int32_t d = (int32_t) (j % dh);
+                for (int32_t r = 0; r < n_write; ++r) {
+                    const float val = v_f32[(((li * (size_t) hkv + (size_t) h) * (size_t) n_slots + (size_t) r) * (size_t) dh) + (size_t) d];
+                    halo_convert_from_f32(v->type, &val, raw_buf.data(), 1);
+                    ggml_backend_tensor_set(v, raw_buf.data(), ((size_t) dst_cells[r] + (size_t) j * kv_size) * v_el_bytes, v_el_bytes);
+                }
+            }
+        }
+    }
+
+    for (int32_t r = 0; r < n_write; ++r) {
+        const uint32_t idx = dst_cells[r];
+        cells.pos_set(idx, pos_arr[r]);
+        cells.seq_add(idx, seq_id);
+        v_cell_log_m[strm][idx]     = log_m ? log_m[r] : 0.0f;
+        v_cell_is_recall[strm][idx] = 1;
+    }
+
+    return n_write;
 }

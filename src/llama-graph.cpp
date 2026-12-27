@@ -1700,6 +1700,11 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
                 ggml_set_output(t_layer_inp[il]);
             }
         }
+        if (params.cparams.noesis_halo_tap_layer >= 0 &&
+            (size_t) params.cparams.noesis_halo_tap_layer < t_layer_inp.size() &&
+            t_layer_inp[params.cparams.noesis_halo_tap_layer] != nullptr) {
+            ggml_set_output(t_layer_inp[params.cparams.noesis_halo_tap_layer]);
+        }
     }
     // the chains are read on the host after compute, so keep every one alive
     for (auto * tensor : t_sampling_all) {

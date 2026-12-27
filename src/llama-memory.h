@@ -29,6 +29,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // Noesis-Halo v2 O(1) physical cell cap for Global KV cache (0 = disabled / full n_ctx_seq)
+    uint32_t noesis_halo_kv_cap;
 };
 
 // the tensor contexts and backend buffers of a memory instance

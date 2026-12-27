@@ -1784,6 +1784,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    cparams.noesis_halo              = params.noesis_halo;
+    cparams.noesis_halo_window_size  = params.noesis_halo_window_size;
+    cparams.noesis_halo_recall_slots = params.noesis_halo_recall_slots;
+    cparams.noesis_halo_sink_size    = params.noesis_halo_sink_size;
+    cparams.noesis_halo_gist_path    = params.noesis_halo_gist_path.empty() ? nullptr : params.noesis_halo_gist_path.c_str();
+
     return cparams;
 }
 

@@ -437,6 +437,13 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // Noesis-Halo v2 Strict Total-O(1) KV-Cache & Hierarchical Memory (default: enabled in llama.cpp-noesis)
+        bool         noesis_halo;              // enable Noesis-Halo v2 O(1) hierarchical memory (default: true)
+        int32_t      noesis_halo_window_size;  // GPU live window tokens; 0 = auto (GGUF metadata or 1024)
+        int32_t      noesis_halo_recall_slots; // GPU recall slots; 0 = auto (GGUF metadata or 512)
+        int32_t      noesis_halo_sink_size;    // GPU attention sink slots; 0 = auto (GGUF metadata or 4)
+        const char * noesis_halo_gist_path;    // optional path to noesis_halo.safetensors; NULL = auto-detect beside GGUF
     };
 
     struct llama_model_tensor_override {

@@ -274,6 +274,45 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    //
+    // Noesis-Halo v2 O(1) Global KV integration hooks
+    //
+
+    using halo_clear_cb  = std::function<void()>;
+    using halo_seq_rm_cb = std::function<void(llama_seq_id seq_id, llama_pos p0, llama_pos p1)>;
+
+    void halo_enable(halo_clear_cb on_clear, halo_seq_rm_cb on_seq_rm);
+    bool halo_is_enabled() const { return !v_cell_log_m.empty(); }
+
+    // returns active non-recall cells for seq_id ordered by ascending pos
+    void halo_collect_active_cells(llama_seq_id seq_id, std::vector<std::pair<llama_pos, uint32_t>> & out) const;
+
+    // frees all recall cells belonging to seq_id and resets their +log(m_r) bias
+    void halo_clear_recall_cells(llama_seq_id seq_id);
+
+    // frees the specified evicted cells belonging to seq_id
+    void halo_evict_cells(llama_seq_id seq_id, const std::vector<uint32_t> & cell_idxs);
+
+    // counts currently empty cells in seq_id's stream
+    uint32_t halo_free_cell_count(llama_seq_id seq_id) const;
+
+    // reads K and V of `cell_idxs` across all cache layers into FP32 [n_layers, n_head_kv, n_cells, head_dim]
+    bool halo_read_cells_f32(
+            llama_seq_id seq_id,
+            const std::vector<uint32_t> & cell_idxs,
+            float * out_k,
+            float * out_v) const;
+
+    // allocates `n_slots` empty cells for seq_id, writes FP32 [n_layers, n_head_kv, n_slots, head_dim] K/V,
+    // and marks them as recall cells with additive `+log(m_r)` attention bias and position `pos_arr[r]`
+    int32_t halo_write_recall_cells_f32(
+            llama_seq_id seq_id,
+            int32_t n_slots,
+            const float * k_f32,
+            const float * v_f32,
+            const float * log_m,
+            const llama_pos * pos_arr);
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -353,6 +392,12 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // Noesis-Halo v2 per-stream cell metadata (empty when disabled -> zero overhead)
+    std::vector<std::vector<float>>   v_cell_log_m;
+    std::vector<std::vector<uint8_t>> v_cell_is_recall;
+    halo_clear_cb                     halo_on_clear;
+    halo_seq_rm_cb                    halo_on_seq_rm;
 
     size_t total_size() const;
 

@@ -15,17 +15,17 @@
 <p align="center">
   <a href="https://github.com/Altena-Works/Noesis-Halo">Noesis-Halo</a> ·
   <a href="https://github.com/Altena-Works/Noesis">Noesis v1</a> ·
-  <a href="https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo">Muse-Glimmer 30B INT4</a>
+  <a href="https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF">Muse-Glimmer 30B INT4 v2 GGUF</a>
 </p>
 
 Native C++17 / `ggml` GGUF inference fork of `llama.cpp` providing:
 
-1. **Noesis v1 (`llama-noesis-cli`)** — Attention-Free, Zero-KV, O(1) persistent state inference engine.
-2. **Noesis-Halo v2 (`include/llama-noesis-halo.h`, `src/llama-noesis-halo.cpp`)** — Zero-dependency C++17 Strict Total-O(1) Pyramid KV-Cache (Tier-R/M/L/D), 8-way set-associative Bounded Identifier Dictionary, Episode Gist Bank with O(1) SafeTensors seek loader, and Adaptive Per-Turn TBCR boundary controller.
+1. **Noesis-Halo v2 Runtime (Default ON)** — Strict Total-O(1) hierarchical KV-cache (`W=1024, K=512, S=4`, `Tier-R/M/L/D`, 8-way Bounded Identifier Dictionary, Episode Gist Bank with companion `noesis_halo.safetensors` auto-detection, and Adaptive Per-Turn TBCR) is **enabled by default** across standard and ISWA GGUF models in `llama-cli`, `llama-completion`, and `llama-server`. Pass `--no-noesis-halo` to disable and fall back to standard Full-KV, or override `--noesis-halo-window / --noesis-halo-recall / --noesis-halo-sink / --noesis-halo-gist`.
+2. **Noesis v1 (`llama-noesis-cli`)** — Attention-Free, Zero-KV, O(1) persistent state inference engine.
 
 ## Supported Architectures & Models
+- **Noesis-Halo v2 (Default ON)**: Standard and ISWA GGUF models (e.g., [`4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF`](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF)) and retrofitted frozen pretrained LLMs via [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) (strict O(1) GPU VRAM & Host RAM, 0 B disk spill, automatic companion `noesis_halo.safetensors` gist loading)
 - **Noesis v1**: `4ltena/kasumi-1-137M` (137.18M params, Attention-Free, 0 B KV-Cache, 711.0 KiB O(1) state)
-- **Noesis-Halo v2**: Retrofitted frozen pretrained LLMs via [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) (strict O(1) GPU VRAM & Host RAM, 0 B disk spill, `noesis_halo.safetensors` / embedded SafeTensors gist support)
 
 ## Quickstart — Noesis v1 (`llama-noesis-cli`)
 

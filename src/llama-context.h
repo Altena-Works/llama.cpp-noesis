@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+struct llama_noesis_halo_runtime;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -163,6 +164,12 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_single_chunk(const llama_batch_ext & batch_inp);
+
+    // Noesis-Halo v2 runtime accessors
+    bool halo_is_enabled() const;
+    bool halo_get_metrics(llama_seq_id seq_id, void * out_metrics) const;
+    int32_t halo_revoke(llama_seq_id seq_id, const char * entity_utf8);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -514,6 +521,9 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // Noesis-Halo v2 Strict Total-O(1) runtime (enabled by default in llama.cpp-noesis)
+    std::unique_ptr<llama_noesis_halo_runtime> halo;
 
     bool has_evaluated_once = false;
 

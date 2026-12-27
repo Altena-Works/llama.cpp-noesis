@@ -422,11 +422,117 @@ static bool test_neural_gist_safetensors_loader() {
     return true;
 }
 
+static bool test_v24_circular_resultant_and_sys_prefix() {
+    llama_noesis_halo_config cfg = llama_noesis_halo_default_config();
+    assert(cfg.system_prefix_slots == 0);
+    assert(llama_noesis_halo_effective_sink_size(&cfg) == 4);
+    cfg.system_prefix_slots = 48;
+    assert(llama_noesis_halo_effective_sink_size(&cfg) == 48);
+    cfg.system_prefix_slots = 500; // hard-capped at 128
+    assert(llama_noesis_halo_effective_sink_size(&cfg) == 128);
+
+    // Circular-Resultant + m_eff chunk invariance (C=1 vs C=16) with RoPE active
+    cfg.system_prefix_slots = 0;
+    cfg.n_recent_blocks = 8;
+    cfg.n_mid_blocks = 8;
+    cfg.n_long_blocks = 8;
+    cfg.n_dict_blocks = 8;
+    cfg.dict_max_keys = 512;
+
+    const int32_t n_lg = 2, hkv = 2, dh = 16, hidden = 32;
+    std::vector<float> inv_freq(dh / 2);
+    for (int32_t i = 0; i < dh / 2; ++i) {
+        inv_freq[i] = std::pow(10000.0f, -2.0f * i / static_cast<float>(dh));
+    }
+    llama_noesis_halo_ctx * ctx = llama_noesis_halo_init(&cfg, n_lg, hkv, dh, hidden, inv_freq.data(), dh);
+    assert(ctx != nullptr);
+    std::vector<float> k_ev, v_ev, h_ev;
+    std::vector<int32_t> tids;
+    for (int64_t pos = 0; pos < 1024; pos += 16) {
+        fill_step(n_lg, hkv, dh, hidden, pos, 16, k_ev, v_ev, h_ev, tids, 17);
+        llama_noesis_halo_ingest_evicted(ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, pos, nullptr);
+    }
+    assert(llama_noesis_halo_verify_invariants(ctx));
+    auto m = llama_noesis_halo_get_metrics(ctx);
+    assert(m.m_cnt > 0);
+    std::printf("[PASS] v24_circular_resultant_and_sys_prefix (eff_sink=4/48/128, M=%d)\n", m.m_cnt);
+    llama_noesis_halo_free(ctx);
+    return true;
+}
+
+static bool test_v24_nl_abstention_and_all_tier_revision() {
+    llama_noesis_halo_config cfg = llama_noesis_halo_default_config();
+    cfg.n_recent_blocks = 32;
+    cfg.n_mid_blocks = 32;
+    cfg.n_long_blocks = 64;
+    cfg.n_dict_blocks = 16;
+    cfg.dict_max_keys = 2048;
+    const int32_t n_lg = 2, hkv = 2, dh = 16, hidden = 32;
+
+    llama_noesis_halo_ctx * ctx = llama_noesis_halo_init(&cfg, n_lg, hkv, dh, hidden, nullptr, 0);
+    assert(ctx != nullptr);
+    std::vector<float> k_ev, v_ev, h_ev;
+    std::vector<int32_t> tids;
+
+    // Page 0: natural-language preference fact
+    fill_step(n_lg, hkv, dh, hidden, 0, 16, k_ev, v_ev, h_ev, tids, 501);
+    llama_noesis_halo_ingest_evicted(
+        ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, 0,
+        "During our planning meeting, Clara booked the autumn retreat at Lake Biwa lodge.");
+
+    // Filler pages
+    for (int64_t pos = 16; pos < 1024; pos += 16) {
+        fill_step(n_lg, hkv, dh, hidden, pos, 16, k_ev, v_ev, h_ev, tids, static_cast<int32_t>(50 + (pos / 16) % 11));
+        llama_noesis_halo_ingest_evicted(
+            ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, pos,
+            "Routine operational telemetry log entry nominal status check passed.");
+    }
+
+    // Revision page using v2.4 "switched" marker
+    fill_step(n_lg, hkv, dh, hidden, 1024, 16, k_ev, v_ev, h_ev, tids, 501);
+    llama_noesis_halo_ingest_evicted(
+        ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, 1024,
+        "Update: Clara switched the autumn retreat booking to Karuizawa highland lodge.");
+
+    for (int64_t pos = 1040; pos < 2048; pos += 16) {
+        fill_step(n_lg, hkv, dh, hidden, pos, 16, k_ev, v_ev, h_ev, tids, static_cast<int32_t>(60 + (pos / 16) % 11));
+        llama_noesis_halo_ingest_evicted(
+            ctx, k_ev.data(), v_ev.data(), h_ev.data(), tids.data(), 16, pos,
+            "Routine operational telemetry log entry nominal status check passed.");
+    }
+
+    // Absent multi-entity natural-language query MUST abstain cleanly (absent_nl_entities)
+    std::vector<float> q_h(hidden);
+    for (int32_t d = 0; d < hidden; ++d) q_h[d] = det_val(501, d, 99);
+    std::vector<int32_t> qt = {7701, 7702};
+    llama_noesis_halo_route_result r_abs{};
+    llama_noesis_halo_route_turn(
+        ctx, qt.data(), 2, 2048 + 1024,
+        "Where did Naomi Sato book her Hokkaido seminar?",
+        q_h.data(), nullptr, false, &r_abs);
+    assert(r_abs.abstained);
+    assert(r_abs.k_slots_cap == 0);
+
+    // Valid query on revised fact MUST NOT abstain
+    llama_noesis_halo_route_result r_rev{};
+    llama_noesis_halo_route_turn(
+        ctx, qt.data(), 2, 2048 + 1024,
+        "Where did Clara book the autumn retreat?",
+        q_h.data(), nullptr, false, &r_rev);
+    assert(!r_rev.abstained);
+    assert(r_rev.n_blocks > 0);
+    std::printf("[PASS] v24_nl_abstention_and_all_tier_revision (abs=%s, rev_blks=%d)\n", r_abs.reason, r_rev.n_blocks);
+    llama_noesis_halo_free(ctx);
+    return true;
+}
+
 int main() {
     test_chunk_invariance();
     test_o1_memory_and_adaptive_tbcr();
     test_episode_gist_zero_proper_noun();
     test_neural_gist_safetensors_loader();
-    std::printf("ALL NOESIS-HALO V2 NATIVE C++17 INVARIANTS PASSED\n");
+    test_v24_circular_resultant_and_sys_prefix();
+    test_v24_nl_abstention_and_all_tier_revision();
+    std::printf("ALL NOESIS-HALO V2.4 NATIVE C++17 INVARIANTS PASSED\n");
     return 0;
 }

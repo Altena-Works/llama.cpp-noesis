@@ -3648,10 +3648,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.noesis_halo_kv_cap);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
+
+                        const uint32_t kv_size_eff =
+                            (params.noesis_halo_kv_cap > 0 && params.noesis_halo_kv_cap < cparams.n_ctx_seq)
+                                ? params.noesis_halo_kv_cap
+                                : cparams.n_ctx_seq;
 
                         res = new llama_kv_cache(
                                 *this,
@@ -3662,7 +3668,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 !cparams.flash_attn,
                                 cparams.offload_kqv,
                                 cparams.kv_unified,
-                                cparams.n_ctx_seq,
+                                kv_size_eff,
                                 cparams.n_seq_max,
                                 hparams.n_swa,
                                 hparams.swa_type,

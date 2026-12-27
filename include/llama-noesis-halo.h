@@ -16,6 +16,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef LLAMA_API
+#    ifdef LLAMA_SHARED
+#        if defined(_WIN32) && !defined(__MINGW32__)
+#            ifdef LLAMA_BUILD
+#                define LLAMA_API __declspec(dllexport)
+#            else
+#                define LLAMA_API __declspec(dllimport)
+#            endif
+#        else
+#            define LLAMA_API __attribute__ ((visibility ("default")))
+#        endif
+#    else
+#        define LLAMA_API
+#    endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,9 +59,10 @@ typedef enum llama_noesis_routing_regime {
 
 typedef struct llama_noesis_halo_config {
     // Tier-0 GPU working desk (strict O(1))
-    int32_t window_size;      // default 1024
-    int32_t sink_size;        // default 4
-    int32_t recall_slots;     // default 512 (single locked config across all tasks)
+    int32_t window_size;          // default 1024
+    int32_t sink_size;            // default 4
+    int32_t system_prefix_slots;  // default 0 (optional bounded O(1) pin <= 128; 0 = 0-bit default sink_size)
+    int32_t recall_slots;         // default 512 (single locked config across all tasks)
 
     // Tier-1 Host R/M/L/D pyramid (strictly pre-allocated O(1))
     int32_t page_size;        // default 16
@@ -58,7 +75,7 @@ typedef struct llama_noesis_halo_config {
 
     // Tier-2 Bounded Identifier Dictionary (8-way set-associative, 0 B disk spill)
     int32_t dict_max_keys;     // default 16384 (multiple of 8)
-    int32_t dict_max_postings; // default 8
+    int32_t dict_max_postings; // default 16
     float   pin_salience_thresh; // default 2.10f
 
     // Tier-2.5 Compact Episode / Topic-Direction Gist Bank (strictly O(1), 0 B disk spill)
@@ -84,6 +101,7 @@ typedef struct llama_noesis_halo_config {
     // RoPE & Multiplicity
     bool    enable_log_mult_bias;
     bool    enable_phase_aligned_coarsening;
+    bool    rope_interleaved; // false = NEOX split-half (j, j+half); true = NORM interleaved (2j, 2j+1)
     int32_t rephase_recall_beyond; // default 16384; <= 0 disables (NoPE)
 } llama_noesis_halo_config;
 
@@ -122,11 +140,12 @@ typedef struct llama_noesis_halo_route_result {
 
 typedef struct llama_noesis_halo_ctx llama_noesis_halo_ctx;
 
-llama_noesis_halo_config llama_noesis_halo_default_config(void);
+LLAMA_API llama_noesis_halo_config llama_noesis_halo_default_config(void);
+LLAMA_API int32_t llama_noesis_halo_effective_sink_size(const llama_noesis_halo_config * cfg);
 
 // Creates a pre-allocated Strict Total-O(1) Pyramid KV + Adaptive Per-Turn TBCR context.
 // inv_freq: optional [rotary_dim/2] FP32 array for RoPE Phase-Aligned Coarsening (NULL for NoPE).
-llama_noesis_halo_ctx * llama_noesis_halo_init(
+LLAMA_API llama_noesis_halo_ctx * llama_noesis_halo_init(
         const llama_noesis_halo_config * cfg,
         int32_t n_global_layers,
         int32_t n_kv_heads,
@@ -135,16 +154,16 @@ llama_noesis_halo_ctx * llama_noesis_halo_init(
         const float * inv_freq,
         int32_t rotary_dim);
 
-void llama_noesis_halo_free(llama_noesis_halo_ctx * ctx);
-void llama_noesis_halo_reset(llama_noesis_halo_ctx * ctx);
-void llama_noesis_halo_reset_turn_state(llama_noesis_halo_ctx * ctx);
+LLAMA_API void llama_noesis_halo_free(llama_noesis_halo_ctx * ctx);
+LLAMA_API void llama_noesis_halo_reset(llama_noesis_halo_ctx * ctx);
+LLAMA_API void llama_noesis_halo_reset_turn_state(llama_noesis_halo_ctx * ctx);
 
 // Ingests `n_ev` newly evicted tokens into stage_r -> R -> M -> L & Tier-D (chunk-size invariant!).
 // k_ev / v_ev: [n_global_layers, n_kv_heads, n_ev, head_dim] FP32 row-major.
 // h_ev:        [n_ev, hidden_size] FP32 causal-centered semantic hidden (70% depth).
 // tok_ids:     [n_ev] int32 token IDs.
 // page_texts:  optional UTF-8 text snippet for these tokens (may be NULL for token-only mode).
-void llama_noesis_halo_ingest_evicted(
+LLAMA_API void llama_noesis_halo_ingest_evicted(
         llama_noesis_halo_ctx * ctx,
         const float * k_ev,
         const float * v_ev,
@@ -157,7 +176,7 @@ void llama_noesis_halo_ingest_evicted(
 // Runs Adaptive Per-Turn TBCR 6-Step Strict-O(1) Routing (Always-ON Dual Abstention Gate).
 // query_hidden: optional [hidden_size] FP32 mean hidden state of current turn query (may be NULL).
 // query_q:      optional [n_kv_heads, head_dim] FP32 query vector of last global layer (may be NULL).
-void llama_noesis_halo_route_turn(
+LLAMA_API void llama_noesis_halo_route_turn(
         llama_noesis_halo_ctx * ctx,
         const int32_t * query_tokens,
         int32_t n_query_tokens,
@@ -171,7 +190,7 @@ void llama_noesis_halo_route_turn(
 // Gathers & dequantizes selected blocks for (layer_idx, head_idx) into caller buffers,
 // applying Span-Aware Contiguous-Run FP32 RoPE Rephasing when `t0 - pos > rephase_recall_beyond`.
 // Returns number of gathered slots (<= max_slots).
-int32_t llama_noesis_halo_gather_blocks_kv(
+LLAMA_API int32_t llama_noesis_halo_gather_blocks_kv(
         const llama_noesis_halo_ctx * ctx,
         int32_t layer_idx,
         int32_t head_idx,
@@ -185,7 +204,7 @@ int32_t llama_noesis_halo_gather_blocks_kv(
         int64_t * out_pos);
 
 // NaN-safe +log(m_r) additive attention mask injection (in-place on `[n_q, kv_len]` FP32 mask).
-void llama_noesis_halo_inject_log_mult_mask_f32(
+LLAMA_API void llama_noesis_halo_inject_log_mult_mask_f32(
         float * attn_mask,
         int32_t n_q,
         int32_t kv_len,
@@ -195,7 +214,7 @@ void llama_noesis_halo_inject_log_mult_mask_f32(
 
 // Attaches NeuralTopicGistEncoder weights (mu_bg [D], whiten_proj [d_gist, D],
 // res_a [d_mid, D], res_b [d_gist, d_mid]) and resizes fixed episode buffers to O(n_ep * d_gist).
-bool llama_noesis_halo_set_gist_encoder(
+LLAMA_API bool llama_noesis_halo_set_gist_encoder(
         llama_noesis_halo_ctx * ctx,
         int32_t d_gist,
         int32_t d_mid,
@@ -207,26 +226,44 @@ bool llama_noesis_halo_set_gist_encoder(
 // Loads NeuralTopicGistEncoder directly from ANY SafeTensors file (model.safetensors,
 // noesis_halo.safetensors, noesis_halo_gist.safetensors) or sharded `model.safetensors.index.json`.
 // Supports both `noesis_halo_gist.*` prefixed keys and bare keys in F32 / F16 / BF16.
-bool llama_noesis_halo_load_gist_safetensors(
+LLAMA_API bool llama_noesis_halo_load_gist_safetensors(
         llama_noesis_halo_ctx * ctx,
         const char * path);
 
 // Projects a causal-centered `[hidden_size]` FP32 vector into normalized `[ep_d]` topic gist space.
 // Returns output dimension (`gist_d_vec` if attached, else `hidden_size`), or 0 on error.
-int32_t llama_noesis_halo_project_gist(
+LLAMA_API int32_t llama_noesis_halo_project_gist(
         const llama_noesis_halo_ctx * ctx,
         const float * h_raw,
         float * out_g,
         int32_t max_out);
 
 // Irreversibly revokes all blocks matching `entity_utf8` (`STATE_REVOKED = 11`, 0% leak).
-int32_t llama_noesis_halo_revoke(llama_noesis_halo_ctx * ctx, const char * entity_utf8);
+LLAMA_API int32_t llama_noesis_halo_revoke(llama_noesis_halo_ctx * ctx, const char * entity_utf8);
 
 // Returns current Strict Total-O(1) memory & telemetry metrics.
-llama_noesis_halo_metrics llama_noesis_halo_get_metrics(const llama_noesis_halo_ctx * ctx);
+LLAMA_API llama_noesis_halo_metrics llama_noesis_halo_get_metrics(const llama_noesis_halo_ctx * ctx);
 
 // Debug / verification helper: verifies multiplicity conservation across all valid blocks.
-bool llama_noesis_halo_verify_invariants(const llama_noesis_halo_ctx * ctx);
+LLAMA_API bool llama_noesis_halo_verify_invariants(const llama_noesis_halo_ctx * ctx);
+
+// Forward declaration for llama_context integration helpers (implemented in llama-context.cpp).
+struct llama_context;
+
+// Returns true if Noesis-Halo v2 Strict Total-O(1) runtime is active on `ctx`.
+LLAMA_API bool llama_noesis_halo_context_is_enabled(const struct llama_context * ctx);
+
+// Reads per-sequence Noesis-Halo v2 metrics from an active llama_context (seq_id = 0 for default stream).
+LLAMA_API bool llama_noesis_halo_context_get_metrics(
+        const struct llama_context * ctx,
+        int32_t seq_id,
+        llama_noesis_halo_metrics * out_metrics);
+
+// Irreversibly revokes all blocks matching `entity_utf8` for `seq_id` (or all sequences if seq_id < 0).
+LLAMA_API int32_t llama_noesis_halo_context_revoke(
+        struct llama_context * ctx,
+        int32_t seq_id,
+        const char * entity_utf8);
 
 #ifdef __cplusplus
 }

@@ -606,6 +606,13 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    // Noesis-Halo v2 Strict Total-O(1) KV-Cache & Hierarchical Memory (default ON in llama.cpp-noesis)
+    bool        noesis_halo              = true;
+    int32_t     noesis_halo_window_size  = 0;  // 0 = auto (GGUF metadata or 1024)
+    int32_t     noesis_halo_recall_slots = 0;  // 0 = auto (GGUF metadata or 512)
+    int32_t     noesis_halo_sink_size    = 0;  // 0 = auto (GGUF metadata or 4)
+    std::string noesis_halo_gist_path    = ""; // empty = auto-detect noesis_halo.safetensors beside GGUF
+
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation

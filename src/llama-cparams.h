@@ -76,4 +76,9 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // Noesis-Halo v2 Strict Total-O(1) runtime settings
+    bool     noesis_halo           = true;
+    uint32_t noesis_halo_kv_cap    = 0;  // 0 = disabled/unbounded; >0 = O(1) physical cell cap for Global KV cache
+    int32_t  noesis_halo_tap_layer = -1; // >=0 = 70%-depth layer input tensor marked as output for semantic hidden tap
 };

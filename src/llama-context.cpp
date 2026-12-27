@@ -7,6 +7,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-noesis-halo.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -18,10 +21,553 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+//
+// Noesis-Halo v2 Strict Total-O(1) runtime controller (per llama_context)
+//
+
+struct llama_noesis_halo_runtime {
+    struct seq_state {
+        llama_noesis_halo_ctx * hctx = nullptr;
+        int64_t max_evicted_pos = -1;
+        bool    recall_loaded   = false;
+        bool    routed_for_turn = false;
+        bool    needs_reroute   = false;
+        int32_t last_recall_slots = 0;
+
+        // Bounded O(1) metadata for currently live (non-evicted) GPU window tokens: pos -> (tok_id, hidden_f32)
+        std::unordered_map<llama_pos, std::pair<llama_token, std::vector<float>>> live_meta;
+
+        // Bounded O(1) recent query prompt tokens & mean hidden state for TBCR routing
+        std::vector<llama_token> last_prompt_tokens;
+        std::vector<float>       last_query_hidden;
+
+        ~seq_state() {
+            if (hctx) {
+                llama_noesis_halo_free(hctx);
+                hctx = nullptr;
+            }
+        }
+    };
+
+    llama_noesis_halo_config cfg = llama_noesis_halo_default_config();
+    llama_kv_cache * kv_base = nullptr;
+
+    int32_t n_global_layers = 0;
+    int32_t n_kv_heads      = 0;
+    int32_t head_dim        = 0;
+    int32_t hidden_size     = 0;
+    int32_t rotary_dim      = 0;
+    int32_t tap_layer       = -1;
+
+    std::vector<float> inv_freq;
+    std::string        gist_path;
+    bool               gist_attached_any = false;
+
+    std::unordered_map<llama_seq_id, std::unique_ptr<seq_state>> seqs;
+
+    static bool parse_kv_int(const llama_model & model, const char * key, int32_t & out) {
+        auto it = model.gguf_kv.find(key);
+        if (it == model.gguf_kv.end() || it->second.empty()) {
+            return false;
+        }
+        try {
+            out = std::stoi(it->second);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static std::string detokenize_tokens(const llama_vocab & vocab, const int32_t * tids, size_t n) {
+        std::string text;
+        text.reserve(n * 4);
+        for (size_t i = 0; i < n; ++i) {
+            const llama_token tid = tids[i];
+            if (tid < 0 || tid >= (llama_token) vocab.n_tokens()) {
+                continue;
+            }
+            const std::string & piece = vocab.token_to_piece(tid);
+            text.append(piece);
+            if (text.size() >= 16384) {
+                break;
+            }
+        }
+        return text;
+    }
+
+    seq_state & get_or_create_seq(llama_seq_id seq_id) {
+        auto it = seqs.find(seq_id);
+        if (it != seqs.end()) {
+            return *it->second;
+        }
+        auto st = std::make_unique<seq_state>();
+        st->hctx = llama_noesis_halo_init(
+                &cfg,
+                n_global_layers,
+                n_kv_heads,
+                head_dim,
+                hidden_size,
+                inv_freq.empty() ? nullptr : inv_freq.data(),
+                rotary_dim);
+        if (st->hctx && !gist_path.empty()) {
+            if (llama_noesis_halo_load_gist_safetensors(st->hctx, gist_path.c_str())) {
+                if (!gist_attached_any) {
+                    gist_attached_any = true;
+                    LLAMA_LOG_INFO("llama_noesis_halo: loaded companion Topic Gist Encoder from '%s'\n", gist_path.c_str());
+                }
+            }
+        }
+        auto & ref = *st;
+        seqs.emplace(seq_id, std::move(st));
+        return ref;
+    }
+
+    void on_clear() {
+        for (auto & kv : seqs) {
+            auto & st = *kv.second;
+            if (st.hctx) {
+                llama_noesis_halo_reset(st.hctx);
+            }
+            st.max_evicted_pos = -1;
+            st.recall_loaded   = false;
+            st.routed_for_turn = false;
+            st.needs_reroute   = false;
+            st.last_recall_slots = 0;
+            st.live_meta.clear();
+            st.last_prompt_tokens.clear();
+            st.last_query_hidden.clear();
+        }
+    }
+
+    void on_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        auto handle_one = [&](llama_seq_id sid, seq_state & st) {
+            if (p0 <= 0 && p1 == std::numeric_limits<llama_pos>::max()) {
+                if (st.hctx) {
+                    llama_noesis_halo_reset(st.hctx);
+                }
+                st.max_evicted_pos = -1;
+                st.recall_loaded   = false;
+                st.routed_for_turn = false;
+                st.needs_reroute   = false;
+                st.last_recall_slots = 0;
+                st.live_meta.clear();
+                st.last_prompt_tokens.clear();
+                st.last_query_hidden.clear();
+                return;
+            }
+            // Purge removed live metadata
+            for (auto it = st.live_meta.begin(); it != st.live_meta.end(); ) {
+                if (it->first >= p0 && it->first < p1) {
+                    it = st.live_meta.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            // If rollback reaches into already-evicted archive, reset archive to prevent stale divergence
+            if (st.max_evicted_pos >= 0 && (int64_t) p0 <= st.max_evicted_pos) {
+                if (st.hctx) {
+                    llama_noesis_halo_reset(st.hctx);
+                }
+                st.max_evicted_pos = -1;
+                st.recall_loaded   = false;
+                st.routed_for_turn = false;
+                st.needs_reroute   = false;
+                st.last_recall_slots = 0;
+            } else {
+                // Only recent window trimmed: keep archive intact, clear recall slots & mark reroute
+                if (kv_base && st.recall_loaded) {
+                    kv_base->halo_clear_recall_cells(sid);
+                }
+                st.recall_loaded   = false;
+                st.routed_for_turn = false;
+                st.needs_reroute   = true;
+                st.last_recall_slots = 0;
+            }
+        };
+
+        if (seq_id < 0) {
+            for (auto & kv : seqs) {
+                handle_one(kv.first, *kv.second);
+            }
+        } else {
+            auto it = seqs.find(seq_id);
+            if (it != seqs.end()) {
+                handle_one(seq_id, *it->second);
+            }
+        }
+    }
+
+    void before_decode_chunk(
+            const llama_batch_ext & batch,
+            const llama_vocab & vocab,
+            uint32_t n_ubatch) {
+        if (!kv_base || batch.tokens.empty()) {
+            return;
+        }
+
+        // Collect per-sequence incoming token stats
+        struct seq_batch_info {
+            uint32_t  n_in        = 0;
+            llama_pos min_pos     = std::numeric_limits<llama_pos>::max();
+            llama_pos max_pos     = -1;
+            bool      has_output  = false;
+            std::vector<llama_token> tokens;
+        };
+        std::unordered_map<llama_seq_id, seq_batch_info> per_seq;
+        for (const auto & tok : batch.tokens) {
+            llama_seq_id sid = tok.seq_ids.empty() ? 0 : *tok.seq_ids.begin();
+            auto & info = per_seq[sid];
+            info.n_in++;
+            if (tok.pos[0] >= 0) {
+                info.min_pos = std::min(info.min_pos, tok.pos[0]);
+                info.max_pos = std::max(info.max_pos, tok.pos[0]);
+            }
+            if (tok.output) {
+                info.has_output = true;
+            }
+            if (tok.id != LLAMA_TOKEN_NULL) {
+                info.tokens.push_back(tok.id);
+            }
+        }
+
+        const int32_t eff_sink   = llama_noesis_halo_effective_sink_size(&cfg);
+        const int32_t live_limit = eff_sink + cfg.window_size;
+        const int32_t page_sz    = std::max<int32_t>(1, cfg.page_size);
+
+        for (auto & kv_pair : per_seq) {
+            const llama_seq_id sid = kv_pair.first;
+            const auto & info = kv_pair.second;
+            seq_state & st = get_or_create_seq(sid);
+            if (!st.hctx) {
+                continue;
+            }
+
+            // Track bounded recent prompt tokens when multi-token input arrives (turn boundary / prompt prefill)
+            if (info.n_in > 1 && !info.tokens.empty()) {
+                for (llama_token tid : info.tokens) {
+                    st.last_prompt_tokens.push_back(tid);
+                }
+                if (st.last_prompt_tokens.size() > 512) {
+                    st.last_prompt_tokens.erase(
+                        st.last_prompt_tokens.begin(),
+                        st.last_prompt_tokens.begin() + (ptrdiff_t)(st.last_prompt_tokens.size() - 512));
+                }
+                st.needs_reroute   = true;
+                st.routed_for_turn = false;
+            }
+
+            // 1. Check whether live non-recall cells + incoming tokens exceed window_size + sink_size
+            //    or physical free cells are insufficient for incoming tokens.
+            std::vector<std::pair<llama_pos, uint32_t>> active;
+            kv_base->halo_collect_active_cells(sid, active);
+
+            uint32_t free_cells = kv_base->halo_free_cell_count(sid);
+            bool need_evict = ((int64_t) active.size() + (int64_t) info.n_in > (int64_t) live_limit) ||
+                              (free_cells < info.n_in);
+
+            bool had_recall_before_evict = false;
+            if (need_evict) {
+                // Free stale recall cells first so eviction/incoming always has room
+                if (st.recall_loaded) {
+                    had_recall_before_evict = true;
+                    kv_base->halo_clear_recall_cells(sid);
+                    st.recall_loaded   = false;
+                    st.routed_for_turn = false;
+                    st.last_recall_slots = 0;
+                    st.needs_reroute   = true;
+                    free_cells = kv_base->halo_free_cell_count(sid);
+                }
+
+                // Recompute how many non-sink oldest cells to evict
+                int64_t excess_window = (int64_t) active.size() + (int64_t) info.n_in - (int64_t) live_limit;
+                int64_t excess_phys   = (int64_t) info.n_in - (int64_t) free_cells;
+                // Also leave room for recall_slots if archive will be active
+                int64_t reserve_recall = (int64_t) cfg.recall_slots;
+                int64_t excess_with_recall = (int64_t) info.n_in + reserve_recall - (int64_t) free_cells;
+                int64_t n_evict_need = std::max<int64_t>({ excess_window, excess_phys, excess_with_recall, 0 });
+
+                if (n_evict_need > 0) {
+                    // Round up to page_size multiple when possible for clean page sealing
+                    int64_t n_evict = ((n_evict_need + page_sz - 1) / page_sz) * page_sz;
+
+                    std::vector<uint32_t> evict_cells;
+                    std::vector<llama_pos> evict_pos;
+                    evict_cells.reserve((size_t) n_evict);
+                    evict_pos.reserve((size_t) n_evict);
+
+                    for (const auto & pc : active) {
+                        if ((int32_t) pc.first < eff_sink) {
+                            continue; // strictly protect attention sinks
+                        }
+                        evict_cells.push_back(pc.second);
+                        evict_pos.push_back(pc.first);
+                        if ((int64_t) evict_cells.size() >= n_evict) {
+                            break;
+                        }
+                    }
+
+                    if (!evict_cells.empty()) {
+                        const int32_t n_ev = (int32_t) evict_cells.size();
+                        std::vector<float> k_ev((size_t) n_global_layers * (size_t) n_kv_heads * (size_t) n_ev * (size_t) head_dim, 0.0f);
+                        std::vector<float> v_ev((size_t) n_global_layers * (size_t) n_kv_heads * (size_t) n_ev * (size_t) head_dim, 0.0f);
+                        std::vector<float> h_ev((size_t) n_ev * (size_t) hidden_size, 0.0f);
+                        std::vector<int32_t> tids((size_t) n_ev, 0);
+
+                        if (kv_base->halo_read_cells_f32(sid, evict_cells, k_ev.data(), v_ev.data())) {
+                            for (int32_t i = 0; i < n_ev; ++i) {
+                                auto it_m = st.live_meta.find(evict_pos[i]);
+                                if (it_m != st.live_meta.end()) {
+                                    tids[i] = (int32_t) it_m->second.first;
+                                    if ((int32_t) it_m->second.second.size() == hidden_size) {
+                                        std::memcpy(
+                                            h_ev.data() + (size_t) i * (size_t) hidden_size,
+                                            it_m->second.second.data(),
+                                            (size_t) hidden_size * sizeof(float));
+                                    }
+                                    st.live_meta.erase(it_m);
+                                }
+                            }
+                            const std::string utf8_text = detokenize_tokens(vocab, tids.data(), tids.size());
+                            llama_noesis_halo_ingest_evicted(
+                                    st.hctx,
+                                    k_ev.data(),
+                                    v_ev.data(),
+                                    h_ev.data(),
+                                    tids.data(),
+                                    n_ev,
+                                    (int64_t) evict_pos[0],
+                                    utf8_text.empty() ? nullptr : utf8_text.c_str());
+                            st.max_evicted_pos = std::max<int64_t>(st.max_evicted_pos, (int64_t) evict_pos.back());
+                            const llama_noesis_halo_metrics mev = llama_noesis_halo_get_metrics(st.hctx);
+                            LLAMA_LOG_DEBUG(
+                                "llama_noesis_halo: evict seq=%d n=%d pos=[%d..%d] pages=%lld (R=%d M=%d L=%d D=%d)\n",
+                                sid, n_ev, (int) evict_pos.front(), (int) evict_pos.back(),
+                                (long long) mev.sealed_pages_total, mev.r_cnt, mev.m_cnt, mev.l_cnt, mev.d_cnt);
+                        }
+                        kv_base->halo_evict_cells(sid, evict_cells);
+                        if (info.n_in > 1 || had_recall_before_evict || !st.routed_for_turn) {
+                            st.needs_reroute   = true;
+                            st.routed_for_turn = false;
+                        }
+                    }
+                }
+            }
+
+            // 2. Route & populate GPU recall slots when archive has sealed pages and routing is needed.
+            //    During multi-chunk prompt prefill, defer routing until the final chunk (info.has_output)
+            //    so prefill stays fast and routing uses the full query at the prompt tail.
+            const llama_noesis_halo_metrics m = llama_noesis_halo_get_metrics(st.hctx);
+            const bool should_route =
+                (m.sealed_pages_total > 0) &&
+                ((info.has_output && (st.needs_reroute || !st.routed_for_turn)) ||
+                 (info.n_in == 1 && (st.needs_reroute || !st.routed_for_turn)));
+
+            if (should_route) {
+                if (st.recall_loaded) {
+                    kv_base->halo_clear_recall_cells(sid);
+                    st.recall_loaded = false;
+                    st.last_recall_slots = 0;
+                }
+
+                // Determine current position horizon t0
+                llama_pos t0_pos = info.min_pos;
+                if (t0_pos == std::numeric_limits<llama_pos>::max() || t0_pos <= 0) {
+                    llama_pos pmax = kv_base->seq_pos_max(sid);
+                    t0_pos = (pmax >= 0) ? (pmax + 1) : (llama_pos) (st.max_evicted_pos + 1);
+                }
+
+                // Build query token list (prefer recent prompt tail)
+                const std::vector<llama_token> & q_src =
+                    !st.last_prompt_tokens.empty() ? st.last_prompt_tokens : info.tokens;
+                std::vector<int32_t> q_tids;
+                q_tids.reserve(q_src.size());
+                for (llama_token tid : q_src) {
+                    q_tids.push_back((int32_t) tid);
+                }
+                const std::string q_text = detokenize_tokens(vocab, q_tids.data(), q_tids.size());
+                const float * q_hid = ((int32_t) st.last_query_hidden.size() == hidden_size)
+                    ? st.last_query_hidden.data()
+                    : nullptr;
+
+                llama_noesis_halo_route_result rres{};
+                llama_noesis_halo_route_turn(
+                        st.hctx,
+                        q_tids.empty() ? nullptr : q_tids.data(),
+                        (int32_t) q_tids.size(),
+                        (int64_t) t0_pos,
+                        q_text.empty() ? nullptr : q_text.c_str(),
+                        q_hid,
+                        nullptr,
+                        /*commit_turn_state=*/ info.n_in > 1 || info.has_output,
+                        &rres);
+
+                int32_t dbg_gathered = 0;
+                int32_t dbg_written  = 0;
+
+                if (!rres.abstained && rres.n_blocks > 0 && rres.k_slots_cap > 0) {
+                    uint32_t avail_free = kv_base->halo_free_cell_count(sid);
+                    int32_t max_budget = (avail_free > info.n_in)
+                        ? (int32_t) std::min<uint32_t>((uint32_t) std::min(cfg.recall_slots, rres.k_slots_cap), avail_free - info.n_in)
+                        : 0;
+                    if (max_budget > 0) {
+                        std::vector<float>   k_all((size_t) n_global_layers * (size_t) n_kv_heads * (size_t) max_budget * (size_t) head_dim, 0.0f);
+                        std::vector<float>   v_all((size_t) n_global_layers * (size_t) n_kv_heads * (size_t) max_budget * (size_t) head_dim, 0.0f);
+                        std::vector<float>   log_m((size_t) max_budget, 0.0f);
+                        std::vector<int64_t> pos64((size_t) max_budget, 0);
+
+                        int32_t n_gathered = 0;
+                        for (int32_t li = 0; li < n_global_layers; ++li) {
+                            for (int32_t h = 0; h < n_kv_heads; ++h) {
+                                float * kd = k_all.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) max_budget * (size_t) head_dim;
+                                float * vd = v_all.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) max_budget * (size_t) head_dim;
+                                int32_t g = llama_noesis_halo_gather_blocks_kv(
+                                        st.hctx, li, h,
+                                        rres.blocks, rres.n_blocks,
+                                        (int64_t) t0_pos, max_budget,
+                                        kd, vd,
+                                        (li == 0 && h == 0) ? log_m.data() : nullptr,
+                                        (li == 0 && h == 0) ? pos64.data() : nullptr);
+                                if (li == 0 && h == 0) {
+                                    n_gathered = g;
+                                }
+                            }
+                        }
+
+                        if (n_gathered > 0) {
+                            // Repack contiguous stride if n_gathered < max_budget
+                            if (n_gathered < max_budget) {
+                                std::vector<float> k_pack((size_t) n_global_layers * (size_t) n_kv_heads * (size_t) n_gathered * (size_t) head_dim);
+                                std::vector<float> v_pack((size_t) n_global_layers * (size_t) n_kv_heads * (size_t) n_gathered * (size_t) head_dim);
+                                for (int32_t li = 0; li < n_global_layers; ++li) {
+                                    for (int32_t h = 0; h < n_kv_heads; ++h) {
+                                        const float * ks = k_all.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) max_budget * (size_t) head_dim;
+                                        const float * vs = v_all.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) max_budget * (size_t) head_dim;
+                                        float * kd = k_pack.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) n_gathered * (size_t) head_dim;
+                                        float * vd = v_pack.data() + ((size_t) li * (size_t) n_kv_heads + (size_t) h) * (size_t) n_gathered * (size_t) head_dim;
+                                        std::memcpy(kd, ks, (size_t) n_gathered * (size_t) head_dim * sizeof(float));
+                                        std::memcpy(vd, vs, (size_t) n_gathered * (size_t) head_dim * sizeof(float));
+                                    }
+                                }
+                                k_all.swap(k_pack);
+                                v_all.swap(v_pack);
+                            }
+
+                            // Clamp recall positions strictly below current min query pos so causal mask always passes
+                            const llama_pos max_vis_pos = std::max<llama_pos>(0, t0_pos - 1);
+                            std::vector<llama_pos> recall_pos((size_t) n_gathered);
+                            for (int32_t r = 0; r < n_gathered; ++r) {
+                                int64_t p = pos64[r];
+                                if (p < 0) p = 0;
+                                if (p > (int64_t) max_vis_pos) p = (int64_t) max_vis_pos;
+                                recall_pos[r] = (llama_pos) p;
+                            }
+
+                            st.last_recall_slots = kv_base->halo_write_recall_cells_f32(
+                                    sid, n_gathered, k_all.data(), v_all.data(), log_m.data(), recall_pos.data());
+                            st.recall_loaded = (st.last_recall_slots > 0);
+                            dbg_gathered = n_gathered;
+                            dbg_written  = st.last_recall_slots;
+                        }
+                    }
+                }
+                LLAMA_LOG_INFO(
+                    "llama_noesis_halo: route seq=%d t0=%d pages=%lld regime=%d abstained=%d reason='%s' blks=%d gathered=%d written=%d q_toks=%zu\n",
+                    sid, (int) t0_pos, (long long) m.sealed_pages_total,
+                    rres.regime, rres.abstained ? 1 : 0, rres.reason,
+                    rres.n_blocks, dbg_gathered, dbg_written, q_tids.size());
+                st.needs_reroute   = false;
+                st.routed_for_turn = true;
+            }
+        }
+        (void) n_ubatch;
+    }
+
+    void after_ubatch(
+            const llama_ubatch & ubatch,
+            const llm_graph_result * res,
+            ggml_backend_sched_t sched) {
+        if (!kv_base || ubatch.n_tokens == 0) {
+            return;
+        }
+
+        // Try to read 70%-depth hidden states if available and shape matches [hidden_size, n_tokens]
+        std::vector<float> h_buf;
+        bool has_hidden = false;
+        if (tap_layer >= 0 && res) {
+            ggml_tensor * t_h = res->get_layer_inp(tap_layer);
+            if (t_h && t_h->type == GGML_TYPE_F32 &&
+                t_h->ne[0] == (int64_t) hidden_size &&
+                t_h->ne[1] == (int64_t) ubatch.n_tokens) {
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched, t_h);
+                if (b) {
+                    h_buf.resize((size_t) hidden_size * (size_t) ubatch.n_tokens);
+                    ggml_backend_tensor_get_async(b, t_h, h_buf.data(), 0, h_buf.size() * sizeof(float));
+                    ggml_backend_synchronize(b);
+                    has_hidden = true;
+                }
+            }
+        }
+
+        const size_t max_live_entries = (size_t) (llama_noesis_halo_effective_sink_size(&cfg) + cfg.window_size + 2048);
+
+        // Update per-sequence O(1) live token/hidden metadata and rolling query hidden mean
+        std::unordered_map<llama_seq_id, std::pair<std::vector<float>, int32_t>> seq_h_sum;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const llama_seq_id sid = ubatch.seq_id[i][0];
+            const llama_pos    pos = ubatch.pos[i];
+            const llama_token  tid = ubatch.token ? ubatch.token[i] : LLAMA_TOKEN_NULL;
+            seq_state & st = get_or_create_seq(sid);
+
+            auto & entry = st.live_meta[pos];
+            entry.first = tid;
+            if (has_hidden) {
+                entry.second.assign(
+                    h_buf.data() + (size_t) i * (size_t) hidden_size,
+                    h_buf.data() + (size_t) (i + 1) * (size_t) hidden_size);
+                auto & acc = seq_h_sum[sid];
+                if (acc.first.empty()) {
+                    acc.first.assign((size_t) hidden_size, 0.0f);
+                }
+                const float * src = entry.second.data();
+                for (int32_t d = 0; d < hidden_size; ++d) {
+                    acc.first[d] += src[d];
+                }
+                acc.second++;
+            }
+
+            // Hard O(1) cap safeguard on live_meta
+            if (st.live_meta.size() > max_live_entries) {
+                llama_pos oldest_pos = std::numeric_limits<llama_pos>::max();
+                for (const auto & kvp : st.live_meta) {
+                    if (kvp.first < oldest_pos) {
+                        oldest_pos = kvp.first;
+                    }
+                }
+                if (oldest_pos != std::numeric_limits<llama_pos>::max()) {
+                    st.live_meta.erase(oldest_pos);
+                }
+            }
+        }
+
+        if (has_hidden && ubatch.n_tokens > 1) {
+            for (auto & kvp : seq_h_sum) {
+                if (kvp.second.second <= 0) continue;
+                seq_state & st = get_or_create_seq(kvp.first);
+                st.last_query_hidden.resize((size_t) hidden_size);
+                const float inv = 1.0f / (float) kvp.second.second;
+                for (int32_t d = 0; d < hidden_size; ++d) {
+                    st.last_query_hidden[d] = kvp.second.first[d] * inv;
+                }
+            }
+        }
+    }
+};
 
 //
 // llama_context
@@ -562,17 +1108,187 @@ llama_context::llama_context(
     }
 
     // init the memory module
+    // Resolve Noesis-Halo v2 Strict Total-O(1) configuration before memory creation so Global KV allocation is O(1)
+    llama_noesis_halo_config halo_cfg = llama_noesis_halo_default_config();
+    cparams.noesis_halo           = params.noesis_halo;
+    cparams.noesis_halo_kv_cap    = 0;
+    cparams.noesis_halo_tap_layer = -1;
+
+    const bool halo_candidate =
+        params.noesis_halo &&
+        !hparams.vocab_only &&
+        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+        !cparams.embeddings &&
+        cparams.causal_attn &&
+        !hparams.is_mla() &&
+        !llm_arch_is_recurrent(model.arch) &&
+        !llm_arch_is_hybrid(model.arch) &&
+        model.arch != LLM_ARCH_MINIMAX_M3 &&
+        model.arch != LLM_ARCH_GLM_DSA &&
+        model.arch != LLM_ARCH_DEEPSEEK32 &&
+        model.arch != LLM_ARCH_MISTRAL_LARGE4 &&
+        model.arch != LLM_ARCH_GLM5_NEXT &&
+        model.arch != LLM_ARCH_MOSHI &&
+        model.arch != LLM_ARCH_HY_V4 &&
+        model.arch != LLM_ARCH_DOTS3NOTE &&
+        model.arch != LLM_ARCH_HY_V4_FLASH &&
+        model.arch != LLM_ARCH_DEEPSEEK4 &&
+        model.arch != LLM_ARCH_DEEPSEEK41 &&
+        model.arch != LLM_ARCH_DFLASH &&
+        model.arch != LLM_ARCH_GEMMA4_ASSISTANT;
+
+    if (halo_candidate) {
+        // Apply GGUF embedded noesis_halo.* metadata if present
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.window_size",     halo_cfg.window_size);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.sink_size",       halo_cfg.sink_size);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.recall_slots",    halo_cfg.recall_slots);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.page_size",       halo_cfg.page_size);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_recent_blocks", halo_cfg.n_recent_blocks);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_mid_blocks",    halo_cfg.n_mid_blocks);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_long_blocks",   halo_cfg.n_long_blocks);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.n_dict_blocks",   halo_cfg.n_dict_blocks);
+        llama_noesis_halo_runtime::parse_kv_int(model, "noesis_halo.dict_max_keys",   halo_cfg.dict_max_keys);
+
+        // Apply explicit caller / CLI overrides
+        if (params.noesis_halo_window_size  > 0) halo_cfg.window_size  = params.noesis_halo_window_size;
+        if (params.noesis_halo_recall_slots > 0) halo_cfg.recall_slots = params.noesis_halo_recall_slots;
+        if (params.noesis_halo_sink_size    > 0) halo_cfg.sink_size    = params.noesis_halo_sink_size;
+
+        const uint32_t eff_sink = (uint32_t) llama_noesis_halo_effective_sink_size(&halo_cfg);
+        const uint32_t per_seq_cap = GGML_PAD(
+            eff_sink + (uint32_t) halo_cfg.recall_slots + (uint32_t) halo_cfg.window_size +
+            cparams.n_ubatch + (uint32_t) std::max<int32_t>(16, halo_cfg.page_size), 256);
+        const uint32_t total_cap = cparams.kv_unified ? GGML_PAD(per_seq_cap * cparams.n_seq_max, 256) : per_seq_cap;
+
+        cparams.noesis_halo_kv_cap = total_cap;
+        if (hparams.n_layer() > 0) {
+            cparams.noesis_halo_tap_layer = (int32_t) ((hparams.n_layer() * 7) / 10);
+        }
+    }
+
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
-            /*.ctx_type  =*/ cparams.ctx_type,
-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.type_k             =*/ params.type_k,
+            /*.type_v             =*/ params.type_v,
+            /*.swa_full           =*/ params.swa_full,
+            /*.ctx_type           =*/ cparams.ctx_type,
+            /*.mem_other          =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc           =*/ model.no_alloc(),
+            /*.noesis_halo_kv_cap =*/ cparams.noesis_halo_kv_cap,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+    }
+
+    // Attach Noesis-Halo v2 runtime controller to Global KV cache when eligible & allocated
+    if (halo_candidate && memory && !model.no_alloc()) {
+        llama_kv_cache * kv_base = nullptr;
+        if (auto * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+            kv_base = kv_iswa->get_base();
+        } else if (auto * kv_plain = dynamic_cast<llama_kv_cache *>(memory.get())) {
+            kv_base = kv_plain;
+        }
+
+        if (kv_base) {
+            const auto layer_ids = kv_base->get_layer_ids();
+            bool uniform = !layer_ids.empty();
+            int32_t hkv0 = 0;
+            int32_t dh0  = 0;
+            bool any_rope = false;
+            for (size_t i = 0; i < layer_ids.size(); ++i) {
+                const uint32_t il = layer_ids[i];
+                const int32_t hkv = (int32_t) hparams.n_head_kv(il);
+                const int32_t dhk = (int32_t) hparams.n_embd_head_k(il);
+                const int32_t dhv = (int32_t) hparams.n_embd_head_v(il);
+                if (i == 0) {
+                    hkv0 = hkv;
+                    dh0  = dhk;
+                }
+                if (hkv <= 0 || dhk <= 0 || hkv != hkv0 || dhk != dh0 || dhv != dh0) {
+                    uniform = false;
+                    break;
+                }
+                if (hparams.has_rope(il)) {
+                    any_rope = true;
+                }
+            }
+
+            if (uniform) {
+                auto rt = std::make_unique<llama_noesis_halo_runtime>();
+                rt->cfg             = halo_cfg;
+                rt->kv_base         = kv_base;
+                rt->n_global_layers = (int32_t) layer_ids.size();
+                rt->n_kv_heads      = hkv0;
+                rt->head_dim        = dh0;
+                rt->hidden_size     = (int32_t) hparams.n_embd;
+                rt->tap_layer       = cparams.noesis_halo_tap_layer;
+
+                // Configure RoPE convention (NoPE vs NEOX split-half vs NORM interleaved)
+                const char * rope_label = "NoPE";
+                const uint32_t n_rot_global = hparams.n_rot(layer_ids[0]);
+                if (any_rope && n_rot_global > 0 && cparams.rope_freq_base > 0.0f) {
+                    rt->rotary_dim = std::min<int32_t>((int32_t) n_rot_global, dh0);
+                    rt->cfg.rope_interleaved = (hparams.rope_type == LLAMA_ROPE_TYPE_NORM);
+                    const int32_t half_r = rt->rotary_dim / 2;
+                    rt->inv_freq.resize((size_t) half_r);
+                    for (int32_t j = 0; j < half_r; ++j) {
+                        rt->inv_freq[j] = std::pow(cparams.rope_freq_base, -2.0f * (float) j / (float) rt->rotary_dim);
+                    }
+                    rope_label = rt->cfg.rope_interleaved ? "NORM" : "NEOX";
+                } else {
+                    rt->rotary_dim = 0;
+                    rt->cfg.rephase_recall_beyond = 0; // NoPE
+                }
+
+                // Resolve companion Topic Gist SafeTensors path (explicit flag or beside GGUF)
+                if (params.noesis_halo_gist_path && params.noesis_halo_gist_path[0] != '\0') {
+                    rt->gist_path = params.noesis_halo_gist_path;
+                } else if (!model.path_model.empty()) {
+                    std::string gist_name = "noesis_halo.safetensors";
+                    auto it_g = model.gguf_kv.find("noesis_halo.gist_adapter_file");
+                    if (it_g != model.gguf_kv.end() && !it_g->second.empty()) {
+                        gist_name = it_g->second;
+                    }
+                    try {
+                        std::filesystem::path candidate = std::filesystem::path(model.path_model).parent_path() / gist_name;
+                        if (std::filesystem::exists(candidate)) {
+                            rt->gist_path = candidate.string();
+                        }
+                    } catch (...) {
+                    }
+                }
+
+                auto * rt_raw = rt.get();
+                kv_base->halo_enable(
+                    [rt_raw]() { rt_raw->on_clear(); },
+                    [rt_raw](llama_seq_id sid, llama_pos p0, llama_pos p1) { rt_raw->on_seq_rm(sid, p0, p1); });
+
+                // Eagerly initialize seq 0 so companion gist is validated at startup and metrics are ready immediately
+                rt->get_or_create_seq(0);
+
+                LLAMA_LOG_INFO(
+                    "%s: Noesis-Halo v2 enabled (default ON): window=%d, sink=%d, recall=%d, kv_cells=%u (logical n_ctx_seq=%u), global_layers=%d, rope=%s, gist=%s\n",
+                    __func__,
+                    rt->cfg.window_size,
+                    llama_noesis_halo_effective_sink_size(&rt->cfg),
+                    rt->cfg.recall_slots,
+                    kv_base->get_size(),
+                    cparams.n_ctx_seq,
+                    rt->n_global_layers,
+                    rope_label,
+                    rt->gist_path.empty() ? "none" : rt->gist_path.c_str());
+
+                halo = std::move(rt);
+            } else {
+                cparams.noesis_halo = false;
+                cparams.noesis_halo_tap_layer = -1;
+            }
+        } else {
+            cparams.noesis_halo = false;
+            cparams.noesis_halo_tap_layer = -1;
+        }
+    } else if (!params.noesis_halo) {
+        LLAMA_LOG_INFO("%s: Noesis-Halo v2 disabled by configuration (--no-noesis-halo)\n", __func__);
     }
 
     // init backends
@@ -673,6 +1389,12 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // detach Noesis-Halo runtime before KV memory is destroyed
+    if (halo && halo->kv_base) {
+        halo->kv_base->halo_enable(nullptr, nullptr);
+    }
+    halo.reset();
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -2375,6 +3097,119 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // When Noesis-Halo v2 is active and a batch spans more than one ubatch, process in ubatch-sized
+    // chunks so each chunk can evict completed KV cells into the O(1) Host pyramid before the next chunk allocates.
+    if (halo && batch_inp.tokens.size() > cparams.n_ubatch && sampling.samplers.empty()) {
+        const size_t n_total = batch_inp.tokens.size();
+        const size_t step    = std::max<size_t>(1, cparams.n_ubatch);
+        const int64_t n_vocab = model.vocab.n_tokens();
+
+        // Count outputs across all chunks to detect whether non-final chunks request logits (e.g. perplexity)
+        size_t total_outputs = 0;
+        bool has_early_outputs = false;
+        const size_t last_chunk_start = ((n_total - 1) / step) * step;
+        for (size_t i = 0; i < n_total; ++i) {
+            if (batch_inp.tokens[i].output || cparams.embeddings) {
+                total_outputs++;
+                if (i < last_chunk_start) {
+                    has_early_outputs = true;
+                }
+            }
+        }
+
+        std::vector<float>   merged_logits;
+        std::vector<int32_t> merged_out_ids;
+        if (has_early_outputs && total_outputs > 0) {
+            merged_logits.reserve(total_outputs * (size_t) n_vocab);
+            merged_out_ids.assign(n_total, -1);
+        }
+
+        int32_t out_cursor = 0;
+        for (size_t offset = 0; offset < n_total; offset += step) {
+            const size_t len = std::min(step, n_total - offset);
+            llama_batch_ext sub(
+                len,
+                batch_inp.n_embd_inp,
+                batch_inp.n_embd_inp_enc,
+                batch_inp.n_seq_max,
+                batch_inp.mem,
+                batch_inp.n_vocab,
+                batch_inp.n_pos_per_embd);
+            sub.n_embd     = batch_inp.n_embd;
+            sub.span_types = batch_inp.span_types;
+            sub.tokens.reserve(len);
+
+            for (size_t i = 0; i < len; ++i) {
+                auto tok = batch_inp.tokens[offset + i];
+                if (tok.has_embd && batch_inp.n_embd > 0) {
+                    const size_t new_off = sub.embd.size();
+                    sub.embd.insert(
+                        sub.embd.end(),
+                        batch_inp.embd.begin() + (ptrdiff_t) tok.embd_off,
+                        batch_inp.embd.begin() + (ptrdiff_t) (tok.embd_off + batch_inp.n_embd));
+                    tok.embd_off = new_off;
+                }
+                if (tok.has_state && batch_inp.n_embd_state > 0) {
+                    const size_t new_off = sub.state.size();
+                    sub.state.insert(
+                        sub.state.end(),
+                        batch_inp.state.begin() + (ptrdiff_t) tok.state_off,
+                        batch_inp.state.begin() + (ptrdiff_t) (tok.state_off + batch_inp.n_embd_state));
+                    tok.state_off = new_off;
+                }
+                sub.tokens.push_back(std::move(tok));
+            }
+
+            const int rc = decode_single_chunk(sub);
+            if (rc != 0) {
+                return rc;
+            }
+
+            if (has_early_outputs && n_outputs > 0 && logits.data) {
+                synchronize();
+                for (size_t i = 0; i < len; ++i) {
+                    if (output_ids[i] >= 0) {
+                        const float * src = get_logits_ith((int32_t) i);
+                        merged_logits.insert(merged_logits.end(), src, src + n_vocab);
+                        merged_out_ids[offset + i] = out_cursor++;
+                    }
+                }
+            }
+        }
+
+        if (has_early_outputs && total_outputs > 0) {
+            if (output_reserve(total_outputs) < total_outputs) {
+                LLAMA_LOG_ERROR("%s: could not reserve merged output buffer for %zu outputs\n", __func__, total_outputs);
+                return -2;
+            }
+            if (logits.data && !merged_logits.empty()) {
+                std::memcpy(logits.data, merged_logits.data(), merged_logits.size() * sizeof(float));
+            }
+            std::fill(output_ids.begin(), output_ids.end(), -1);
+            for (size_t i = 0; i < n_total && i < output_ids.size(); ++i) {
+                output_ids[i] = merged_out_ids[i];
+            }
+            n_outputs = (int32_t) total_outputs;
+        } else if (total_outputs > 0 && last_chunk_start > 0) {
+            // Remap final chunk's local output_ids [0..last_len) to caller's original batch indices [last_chunk_start..n_total)
+            const size_t last_len = n_total - last_chunk_start;
+            std::vector<int32_t> remapped(output_ids.size(), -1);
+            for (size_t i = 0; i < last_len && (last_chunk_start + i) < remapped.size(); ++i) {
+                remapped[last_chunk_start + i] = output_ids[i];
+            }
+            output_ids.swap(remapped);
+        }
+        return 0;
+    }
+
+    return decode_single_chunk(batch_inp);
+}
+
+int llama_context::decode_single_chunk(const llama_batch_ext & batch_inp) {
+    if (halo) {
+        halo->before_decode_chunk(batch_inp, model.vocab, cparams.n_ubatch);
+    }
+
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                 __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
@@ -2740,6 +3575,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+
+        if (halo) {
+            halo->after_ubatch(ubatch, res, sched.get());
+        }
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -4721,10 +5560,75 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.noesis_halo                 =*/ true,
+        /*.noesis_halo_window_size     =*/ 0,
+        /*.noesis_halo_recall_slots    =*/ 0,
+        /*.noesis_halo_sink_size       =*/ 0,
+        /*.noesis_halo_gist_path       =*/ nullptr,
     };
 
     return result;
 }
+
+bool llama_context::halo_is_enabled() const {
+    return halo != nullptr;
+}
+
+bool llama_context::halo_get_metrics(llama_seq_id seq_id, void * out_metrics) const {
+    if (!halo || !out_metrics) {
+        return false;
+    }
+    auto it = halo->seqs.find(seq_id);
+    if (it == halo->seqs.end() || !it->second->hctx) {
+        return false;
+    }
+    *static_cast<llama_noesis_halo_metrics *>(out_metrics) = llama_noesis_halo_get_metrics(it->second->hctx);
+    return true;
+}
+
+int32_t llama_context::halo_revoke(llama_seq_id seq_id, const char * entity_utf8) {
+    if (!halo || !entity_utf8) {
+        return 0;
+    }
+    int32_t total = 0;
+    if (seq_id < 0) {
+        for (auto & kv : halo->seqs) {
+            if (kv.second->hctx) {
+                total += llama_noesis_halo_revoke(kv.second->hctx, entity_utf8);
+                kv.second->needs_reroute = true;
+            }
+        }
+    } else {
+        auto it = halo->seqs.find(seq_id);
+        if (it != halo->seqs.end() && it->second->hctx) {
+            total = llama_noesis_halo_revoke(it->second->hctx, entity_utf8);
+            it->second->needs_reroute = true;
+        }
+    }
+    return total;
+}
+
+extern "C" {
+
+bool llama_noesis_halo_context_is_enabled(const struct llama_context * ctx) {
+    return ctx ? ctx->halo_is_enabled() : false;
+}
+
+bool llama_noesis_halo_context_get_metrics(
+        const struct llama_context * ctx,
+        int32_t seq_id,
+        llama_noesis_halo_metrics * out_metrics) {
+    return ctx ? ctx->halo_get_metrics((llama_seq_id) seq_id, out_metrics) : false;
+}
+
+int32_t llama_noesis_halo_context_revoke(
+        struct llama_context * ctx,
+        int32_t seq_id,
+        const char * entity_utf8) {
+    return ctx ? ctx->halo_revoke((llama_seq_id) seq_id, entity_utf8) : 0;
+}
+
+} // extern "C"
 
 llama_context * llama_init_from_model(
                  llama_model * model,

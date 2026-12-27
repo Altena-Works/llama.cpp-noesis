@@ -1737,6 +1737,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_IMATRIX, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_CONTEXT_SHIFT"));
     add_opt(common_arg(
+        {"--noesis-halo"},
+        {"--no-noesis-halo"},
+        string_format("enable Noesis-Halo v2 Strict Total-O(1) hierarchical KV memory (default: %s)", params.noesis_halo ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.noesis_halo = value;
+        }
+    ).set_env("LLAMA_ARG_NOESIS_HALO"));
+    add_opt(common_arg(
+        {"--noesis-halo-window"}, "N",
+        string_format("Noesis-Halo GPU live window tokens (default: %d, 0 = auto from GGUF or 1024)", params.noesis_halo_window_size),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("noesis-halo-window must be non-negative");
+            }
+            params.noesis_halo_window_size = value;
+        }
+    ).set_env("LLAMA_ARG_NOESIS_HALO_WINDOW"));
+    add_opt(common_arg(
+        {"--noesis-halo-recall"}, "N",
+        string_format("Noesis-Halo GPU recall slots (default: %d, 0 = auto from GGUF or 512)", params.noesis_halo_recall_slots),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("noesis-halo-recall must be non-negative");
+            }
+            params.noesis_halo_recall_slots = value;
+        }
+    ).set_env("LLAMA_ARG_NOESIS_HALO_RECALL"));
+    add_opt(common_arg(
+        {"--noesis-halo-sink"}, "N",
+        string_format("Noesis-Halo GPU attention sink slots (default: %d, 0 = auto from GGUF or 4)", params.noesis_halo_sink_size),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("noesis-halo-sink must be non-negative");
+            }
+            params.noesis_halo_sink_size = value;
+        }
+    ).set_env("LLAMA_ARG_NOESIS_HALO_SINK"));
+    add_opt(common_arg(
+        {"--noesis-halo-gist"}, "FNAME",
+        "path to companion Noesis-Halo Topic Gist SafeTensors (default: auto-detect noesis_halo.safetensors beside GGUF)",
+        [](common_params & params, const std::string & value) {
+            params.noesis_halo_gist_path = value;
+        }
+    ).set_env("LLAMA_ARG_NOESIS_HALO_GIST"));
+    add_opt(common_arg(
         {"--chunks"}, "N",
         string_format("max number of chunks to process (default: %d, -1 = all)", params.n_chunks),
         [](common_params & params, int value) {

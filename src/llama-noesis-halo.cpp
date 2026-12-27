@@ -378,11 +378,13 @@ static bool has_revision_marker(const std::string & text) {
     std::string tl = to_lower_ascii(text);
     static const char * kMarkers[] = {
         "supersede", "replaced", "changed to", "updated to", "revised to",
-        "reassigned to", "corrected to", "no longer", "instead of", "revoked", "cancelled", "deprecated"
+        "reassigned to", "corrected to", "no longer", "instead of", "revoked",
+        "cancelled", "deprecated", "switched", "dropped", "moved to", "shifted to"
     };
     for (const char * m : kMarkers) {
         if (tl.find(m) != std::string::npos) return true;
     }
+    if (text.find("\xE5\x88\x87\xE3\x82\x8A\xE6\x9B\xBF\xE3\x81\x88") != std::string::npos) return true; // UTF-8 "切り替え"
     return false;
 }
 
@@ -485,17 +487,29 @@ static void robust_z_scores(const float * vals, int32_t n, float * out) {
     for (int32_t i = 0; i < n; ++i) out[i] = (vals[i] - med) * inv;
 }
 
-static void rotate_key_fp32(float * k, int32_t dh, int32_t rdim, const float * inv_freq, float delta_pos) {
+static void rotate_key_fp32(float * k, int32_t dh, int32_t rdim, const float * inv_freq, float delta_pos, bool interleaved) {
     if (!inv_freq || rdim <= 0 || std::fabs(delta_pos) < 1e-6f) return;
     int32_t half = rdim / 2;
-    for (int32_t j = 0; j < half; ++j) {
-        float ang = delta_pos * inv_freq[j];
-        float cs = std::cos(ang);
-        float sn = std::sin(ang);
-        float k0 = k[j];
-        float k1 = k[j + half];
-        k[j]        = k0 * cs - k1 * sn;
-        k[j + half] = k1 * cs + k0 * sn;
+    if (interleaved) {
+        for (int32_t j = 0; j < half; ++j) {
+            float ang = delta_pos * inv_freq[j];
+            float cs = std::cos(ang);
+            float sn = std::sin(ang);
+            float k0 = k[2 * j];
+            float k1 = k[2 * j + 1];
+            k[2 * j]     = k0 * cs - k1 * sn;
+            k[2 * j + 1] = k1 * cs + k0 * sn;
+        }
+    } else {
+        for (int32_t j = 0; j < half; ++j) {
+            float ang = delta_pos * inv_freq[j];
+            float cs = std::cos(ang);
+            float sn = std::sin(ang);
+            float k0 = k[j];
+            float k1 = k[j + half];
+            k[j]        = k0 * cs - k1 * sn;
+            k[j + half] = k1 * cs + k0 * sn;
+        }
     }
     (void)dh;
 }
@@ -1226,6 +1240,26 @@ struct llama_noesis_halo_ctx {
             out_tok[out_s]  = rep_tok;
             float inv_mc = 1.0f / static_cast<float>(std::max(1, mc));
 
+            // v2.4 RMS-preserving Circular-Resultant attenuation `sqrt(r_j)` on RoPE pairs:
+            // preserves low-frequency phase alignment (r_j -> 1) while suppressing high-frequency aliasing.
+            const bool apply_cr = cfg.enable_phase_aligned_coarsening && !inv_freq.empty() && groups[b].size() > 1;
+            const int32_t half_rot = apply_cr ? std::min<int32_t>(rotary_dim / 2, static_cast<int32_t>(inv_freq.size())) : 0;
+            std::vector<float> r_pair;
+            if (apply_cr && half_rot > 0) {
+                r_pair.assign(static_cast<size_t>(half_rot), 1.0f);
+                for (int32_t j = 0; j < half_rot; ++j) {
+                    double cb = 0.0, sb = 0.0;
+                    for (int32_t ii : groups[b]) {
+                        double w_i = static_cast<double>(in_mult[ii]) * static_cast<double>(inv_mc);
+                        double ang = static_cast<double>(in_pos[ii] - pc) * static_cast<double>(inv_freq[j]);
+                        cb += w_i * std::cos(ang);
+                        sb += w_i * std::sin(ang);
+                    }
+                    double r2 = std::min(1.0, std::max(0.0, cb * cb + sb * sb));
+                    r_pair[j] = static_cast<float>(std::sqrt(std::sqrt(r2)));
+                }
+            }
+
             double rho_sum = 0.0;
             int32_t rho_cnt = 0;
             for (int32_t li = 0; li < L_g; ++li) {
@@ -1241,7 +1275,7 @@ struct llama_noesis_halo_ctx {
                         double kn2 = 0.0;
                         if (cfg.enable_phase_aligned_coarsening && !inv_freq.empty()) {
                             std::memcpy(k_rot_buf.data(), ks, static_cast<size_t>(Dh) * sizeof(float));
-                            rotate_key_fp32(k_rot_buf.data(), Dh, rotary_dim, inv_freq.data(), static_cast<float>(pc - in_pos[ii]));
+                            rotate_key_fp32(k_rot_buf.data(), Dh, rotary_dim, inv_freq.data(), static_cast<float>(pc - in_pos[ii]), cfg.rope_interleaved);
                             for (int32_t d = 0; d < Dh; ++d) {
                                 kd[d] += w * k_rot_buf[d];
                                 vd[d] += w * vs[d];
@@ -1255,6 +1289,21 @@ struct llama_noesis_halo_ctx {
                             }
                         }
                         w_norm_sum += static_cast<double>(w) * std::sqrt(kn2);
+                    }
+                    if (apply_cr && half_rot > 0) {
+                        if (cfg.rope_interleaved) {
+                            for (int32_t j = 0; j < half_rot; ++j) {
+                                if (2 * j + 1 < Dh) {
+                                    kd[2 * j]     *= r_pair[j];
+                                    kd[2 * j + 1] *= r_pair[j];
+                                }
+                            }
+                        } else {
+                            for (int32_t j = 0; j < half_rot; ++j) {
+                                kd[j] *= r_pair[j];
+                                if (j + half_rot < Dh) kd[j + half_rot] *= r_pair[j];
+                            }
+                        }
                     }
                     double mean_n2 = 0.0;
                     for (int32_t d = 0; d < Dh; ++d) mean_n2 += static_cast<double>(kd[d]) * static_cast<double>(kd[d]);
@@ -1365,7 +1414,10 @@ struct llama_noesis_halo_ctx {
             d_cnt++;
             return dst;
         }
-        int32_t new_cls = (eff_spec >= 1.40f) ? 4 : 3;
+        // v2.4 Superseded-Code Shield replacement order:
+        // 0: Revoked/Empty -> 2: Superseded non-code (spec<1.4) -> 3: Active non-code
+        // -> 4: Superseded Code/ID (spec>=1.4) -> 5: Active Code/ID (spec>=1.4)
+        int32_t new_cls = (eff_spec >= 1.40f) ? 5 : 3;
         int32_t worst_b = -1;
         int32_t worst_cls = 999;
         float worst_p = std::numeric_limits<float>::infinity();
@@ -1373,13 +1425,14 @@ struct llama_noesis_halo_ctx {
             int32_t gb = d_off + i;
             int32_t cls_i = 3;
             float p = 0.0f;
-            if (block_state[gb] == LLAMA_NOESIS_STATE_REVOKED) {
+            if (block_state[gb] == LLAMA_NOESIS_STATE_REVOKED ||
+                block_state[gb] == LLAMA_NOESIS_STATE_EMPTY || !block_valid[gb]) {
                 return gb;
             } else if (block_state[gb] == LLAMA_NOESIS_STATE_SUPERSEDED) {
-                cls_i = 1;
+                cls_i = (dict.tier_d_spec[i] >= 1.40f) ? 4 : 2;
                 p = dict.tier_d_spec[i];
             } else {
-                cls_i = (dict.tier_d_spec[i] >= 1.40f) ? 4 : 3;
+                cls_i = (dict.tier_d_spec[i] >= 1.40f) ? 5 : 3;
                 p = dict.tier_d_spec[i] + 0.5f * std::log(1.0f + static_cast<float>(block_hits[gb]));
             }
             if (cls_i < worst_cls || (cls_i == worst_cls && p < worst_p)) {
@@ -1510,11 +1563,12 @@ struct llama_noesis_halo_ctx {
                         (k < static_cast<int32_t>(ids_nodate.size())) ? hash_str_key(ids_nodate[k].norm, 2) : 0ULL;
                 }
                 if (is_rev && !ids_nodate.empty()) {
-                    // Supersede strictly earlier Tier-D (and overlapping R/M/L) blocks sharing a primary entity
+                    // v2.4 Safe Auto Active Revision: Tier-D + All-Tier O(1) NL revision + conservative coarse propagation
+                    std::unordered_set<int64_t> sup_ops;
                     for (int32_t od = 0; od < n_d; ++od) {
                         int32_t ogb = d_off + od;
                         if (od == dl || !block_valid[ogb] || block_state[ogb] == LLAMA_NOESIS_STATE_REVOKED) continue;
-                        if (block_orig_page[ogb] >= page_id - 1) continue;
+                        if (block_orig_page[ogb] >= page_id - 2) continue;
                         bool shared = false;
                         for (int32_t k1 = 0; k1 < std::min(kMaxTierDMeta, static_cast<int32_t>(ids_nodate.size())); ++k1) {
                             uint64_t h1 = dict.tier_d_ents[static_cast<size_t>(dl) * kMaxTierDMeta + k1];
@@ -1526,14 +1580,51 @@ struct llama_noesis_halo_ctx {
                         }
                         if (shared) {
                             block_state[ogb] = LLAMA_NOESIS_STATE_SUPERSEDED;
-                            int64_t sop = block_orig_page[ogb];
-                            int64_t sop_hi = std::min(sop + 1, page_id - 3);
-                            for (int32_t bi = 0; bi < n_tot; ++bi) {
-                                if (bi == dst_d || !block_valid[bi] || block_state[bi] == LLAMA_NOESIS_STATE_REVOKED) continue;
-                                if (block_orig_page[bi] >= page_id - 2) continue;
-                                if (block_orig_page[bi] <= sop_hi && sop <= block_orig_page_end[bi]) {
-                                    block_state[bi] = LLAMA_NOESIS_STATE_SUPERSEDED;
+                            sup_ops.insert(block_orig_page[ogb]);
+                        }
+                    }
+                    // All-tier O(1) revision check for unpinned Tier-R/M natural-language facts (<=4*16 postings)
+                    std::unordered_set<std::string> rev_id_norms;
+                    for (const auto & e : ids_nodate) rev_id_norms.insert(e.norm);
+                    auto rev_stems = extract_content_stems(page_txt, rev_id_norms);
+                    std::unordered_set<std::string> rev_stem_set(rev_stems.begin(), rev_stems.end());
+                    if (!rev_stem_set.empty()) {
+                        std::vector<BoundedDict::Posting> r_posts;
+                        for (size_t ei = 0; ei < std::min<size_t>(4, ids_nodate.size()); ++ei) {
+                            dict.query_postings(hash_str_key(ids_nodate[ei].norm, 2), block_gen.data(), block_state.data(), r_posts);
+                            for (const auto & rp : r_posts) {
+                                int32_t pb = rp.blk;
+                                if (pb == dst_d || pb == dst_r || block_state[pb] != LLAMA_NOESIS_STATE_ACTIVE) continue;
+                                int64_t bop0 = block_orig_page[pb], bop1 = block_orig_page_end[pb];
+                                if (bop0 < 0 || bop0 != bop1 || bop0 >= page_id - 2 || sup_ops.count(bop0)) continue;
+                                const char * ptxt = blk_text_ptr(pb);
+                                if (!ptxt || ptxt[0] == '\0') continue;
+                                auto pstems = extract_content_stems(std::string(ptxt), rev_id_norms);
+                                bool attr_hit = false;
+                                for (const auto & ps : pstems) {
+                                    if (rev_stem_set.count(ps)) { attr_hit = true; break; }
                                 }
+                                if (attr_hit) {
+                                    block_state[pb] = LLAMA_NOESIS_STATE_SUPERSEDED;
+                                    sup_ops.insert(bop0);
+                                }
+                            }
+                        }
+                    }
+                    // Propagate conservatively: matching single pages, and coarse blocks ONLY if ALL covered pages are superseded
+                    if (!sup_ops.empty()) {
+                        for (int32_t bi = 0; bi < n_tot; ++bi) {
+                            if (bi == dst_d || !block_valid[bi] || block_state[bi] == LLAMA_NOESIS_STATE_REVOKED) continue;
+                            int64_t bop0 = block_orig_page[bi], bop1 = block_orig_page_end[bi];
+                            if (bop0 < 0 || bop0 >= page_id - 2) continue;
+                            if (bop0 == bop1) {
+                                if (sup_ops.count(bop0)) block_state[bi] = LLAMA_NOESIS_STATE_SUPERSEDED;
+                            } else {
+                                bool all_cov = true;
+                                for (int64_t pk = bop0; pk <= bop1; ++pk) {
+                                    if (!sup_ops.count(pk)) { all_cov = false; break; }
+                                }
+                                if (all_cov) block_state[bi] = LLAMA_NOESIS_STATE_SUPERSEDED;
                             }
                         }
                     }
@@ -1699,6 +1790,7 @@ llama_noesis_halo_config llama_noesis_halo_default_config(void) {
     llama_noesis_halo_config c{};
     c.window_size = 1024;
     c.sink_size = 4;
+    c.system_prefix_slots = 0;
     c.recall_slots = 512;
     c.page_size = 16;
     c.n_recent_blocks = 256;
@@ -1728,8 +1820,15 @@ llama_noesis_halo_config llama_noesis_halo_default_config(void) {
     c.eta_time_flat = 0.28f;
     c.enable_log_mult_bias = true;
     c.enable_phase_aligned_coarsening = true;
+    c.rope_interleaved = false;
     c.rephase_recall_beyond = 16384;
     return c;
+}
+
+int32_t llama_noesis_halo_effective_sink_size(const llama_noesis_halo_config * cfg) {
+    if (!cfg) return 4;
+    int32_t pref = std::min<int32_t>(128, std::max<int32_t>(0, cfg->system_prefix_slots));
+    return std::max<int32_t>(cfg->sink_size, pref);
 }
 
 llama_noesis_halo_ctx * llama_noesis_halo_init(
@@ -2528,6 +2627,7 @@ void llama_noesis_halo_route_turn(
     }
     if (!q_ids.empty() || !q_titled.empty()) {
         std::string wt_top = win_txt_cache.count(top_b) ? win_txt_cache[top_b] : decode_window_text(top_b);
+        float top_m_id = mid_map.count(top_b) ? mid_map[top_b] : 1.0f;
         bool has_absent_code = false;
         for (const auto & qi : q_ids) {
             if (qi.spec >= 1.25f && qi.norm.size() >= 4 && identifier_match_ratio({qi}, wt_top) == 0.0f) {
@@ -2546,8 +2646,62 @@ void llama_noesis_halo_route_turn(
             }
             if (has_titled_conflict) break;
         }
+        // v2.4 Check (iii): Natural-language proper-noun subject(s) absent from archive (ns=2 & ns=3)
+        std::vector<IdentEntry> nl_proper_q;
+        std::unordered_set<std::string> q_norm_set;
+        for (const auto & qi : q_ids) {
+            q_norm_set.insert(qi.norm);
+            bool all_alpha = !qi.norm.empty();
+            for (unsigned char ch : qi.norm) if (!std::isalpha(ch)) { all_alpha = false; break; }
+            if (qi.spec >= 0.95f && qi.norm.size() >= 4 && all_alpha) nl_proper_q.push_back(qi);
+        }
+        std::vector<IdentEntry> absent_nl_proper;
+        if (!used_cont && !nl_proper_q.empty() && top_m_id == 0.0f) {
+            for (const auto & qi : nl_proper_q) {
+                ctx->dict.query_postings(hash_str_key(qi.norm, 2), ctx->block_gen.data(), ctx->block_state.data(), posts);
+                if (!posts.empty()) continue;
+                std::string stm = light_stem(qi.norm);
+                if (stm.size() >= 3) {
+                    ctx->dict.query_postings(hash_str_key(stm, 3), ctx->block_gen.data(), ctx->block_state.data(), posts);
+                    if (!posts.empty()) continue;
+                }
+                absent_nl_proper.push_back(qi);
+            }
+        }
+        bool all_nl_absent = !nl_proper_q.empty() && (absent_nl_proper.size() == nl_proper_q.size());
+        bool has_absent_nl_multi = all_nl_absent && (absent_nl_proper.size() >= 2);
+        bool has_absent_nl_single = all_nl_absent && (absent_nl_proper.size() == 1);
+
         if (has_absent_code) { finish_abstain("absent_code_entity"); return; }
         if (has_titled_conflict) { finish_abstain("titled_entity_conflict"); return; }
+        if (has_absent_nl_multi) { finish_abstain("absent_nl_entities"); return; }
+        if (has_absent_nl_single && max_raw < 0.72f) {
+            float best_alt_sc = -1.0f;
+            std::unordered_set<std::string> seen_alt;
+            for (size_t ri = 0; ri < std::min<size_t>(3, ranked.size()); ++ri) {
+                int32_t cb = ranked[ri].first;
+                std::string wt_c = win_txt_cache.count(cb) ? win_txt_cache[cb] : decode_window_text(cb);
+                auto c_ids = extract_identifiers(wt_c, true);
+                for (const auto & ci : c_ids) {
+                    if (ci.spec < 0.95f || q_norm_set.count(ci.norm) || !seen_alt.insert(ci.norm).second) continue;
+                    if (identifier_match_ratio({ci}, wt_top) > top_m_id) {
+                        uint32_t df_a = ctx->dict.query_postings(hash_str_key(ci.norm, 2), ctx->block_gen.data(), ctx->block_state.data(), posts);
+                        float idf_a = std::log(1.0f + (N_pages + 1.0f) / (static_cast<float>(std::max(1U, df_a)) + 0.5f));
+                        float l_alt = !posts.empty() ? ((idf_a * idf_a) * ci.spec / std::pow(static_cast<float>(std::max(1U, df_a)), 0.65f)) : 8.0f;
+                        float s_lex_a = l_alt / (l_alt + 12.0f);
+                        float s_sem_t = std::max(0.0f, std::min(1.0f, 0.5f * ((ctx->tmp_sem_sims[top_b] - 0.08f) / 0.42f) + 0.5f * ((ctx->tmp_sem_z[top_b] - 2.0f) / 4.0f)));
+                        float s_alt = std::min(1.0f, std::max(s_lex_a, s_sem_t) + 0.20f * std::min(s_lex_a, s_sem_t));
+                        if (s_alt > best_alt_sc) best_alt_sc = s_alt;
+                    }
+                    if (seen_alt.size() >= 8) break;
+                }
+            }
+            float lam_swap = top_adj - best_alt_sc;
+            if (best_alt_sc > ctx->cfg.tau_alt && lam_swap < ctx->cfg.tau_swap) {
+                finish_abstain("nl_counterfactual_swap");
+                return;
+            }
+        }
     }
 
     // Step 5: Adaptive Peaked vs Flat-Hybrid + MMR + Balanced +/-1 Neighbor & Top-2 Episode Header Expansion
@@ -2569,12 +2723,36 @@ void llama_noesis_halo_route_turn(
 
     std::vector<int32_t> selected;
     std::unordered_set<int32_t> sel_set;
+    std::unordered_set<int64_t> sel_raw_pages;
+    std::vector<std::pair<int64_t, int64_t>> sel_coarse_ranges;
+    auto overlaps_selected = [&](int32_t cb) -> bool {
+        int64_t c0 = ctx->block_orig_page[cb], c1 = ctx->block_orig_page_end[cb];
+        if (c0 < 0) return false;
+        if (c0 == c1) {
+            if (sel_raw_pages.count(c0)) return true;
+            for (const auto & rg : sel_coarse_ranges) if (rg.first <= c0 && c0 <= rg.second) return true;
+            return false;
+        }
+        for (int64_t rp : sel_raw_pages) if (c0 <= rp && rp <= c1) return true;
+        for (const auto & rg : sel_coarse_ranges) if (c0 <= rg.second && rg.first <= c1) return true;
+        return false;
+    };
+    auto record_selected = [&](int32_t cb) {
+        selected.push_back(cb);
+        sel_set.insert(cb);
+        int64_t c0 = ctx->block_orig_page[cb], c1 = ctx->block_orig_page_end[cb];
+        if (c0 >= 0) {
+            if (c0 == c1) sel_raw_pages.insert(c0);
+            else sel_coarse_ranges.emplace_back(c0, c1);
+        }
+    };
     int32_t seed_count = 0;
     while (!remaining.empty() && static_cast<int32_t>(selected.size()) < k_blk_cap) {
         int32_t best_b = -1;
         float best_gain = -1e9f;
         for (int32_t b : remaining) {
             if (!selected.empty() && top_active && ctx->block_state[b] == LLAMA_NOESIS_STATE_SUPERSEDED) continue;
+            if (overlaps_selected(b)) continue;
             float sc = adj_sc[b];
             if (!selected.empty() && sc < min_keep) {
                 if (is_peaked || !gs_bridges.count(b) || sc < ctx->cfg.tau_rel) continue;
@@ -2604,12 +2782,29 @@ void llama_noesis_halo_route_turn(
         }
         if (best_b < 0) break;
         remaining.erase(std::remove(remaining.begin(), remaining.end(), best_b), remaining.end());
-        if (sel_set.insert(best_b).second) {
-            selected.push_back(best_b);
+        if (!sel_set.count(best_b) && !overlaps_selected(best_b)) {
+            record_selected(best_b);
             seed_count++;
-            // Balanced +/-1 logical neighbor expansion
+            // Balanced +/-1 logical neighbor expansion (zero coarse/fine overlap + mid-clause op+1 code rescue)
             int64_t op0 = ctx->block_orig_page[best_b];
             int64_t op1 = ctx->block_orig_page_end[best_b];
+            bool active_midclause = false;
+            std::unordered_set<std::string> best_codes;
+            if (op0 >= 0 && op0 == op1 &&
+                ctx->block_state[best_b] != LLAMA_NOESIS_STATE_SUPERSEDED &&
+                ctx->block_state[best_b] != LLAMA_NOESIS_STATE_REVOKED) {
+                const char * btp = ctx->blk_text_ptr(best_b);
+                if (btp && btp[0] != '\0') {
+                    std::string bts(btp);
+                    while (!bts.empty() && std::isspace(static_cast<unsigned char>(bts.back()))) bts.pop_back();
+                    if (!bts.empty() && bts.back() != '.' && bts.back() != '!' && bts.back() != '?') {
+                        active_midclause = true;
+                        for (const auto & ci : extract_identifiers(bts, true)) {
+                            if (ci.spec >= 1.40f) best_codes.insert(ci.norm);
+                        }
+                    }
+                }
+            }
             if (op0 >= 0 && op0 == op1) {
                 int64_t nb_pages[2] = {op1 + 1, op0 - 1};
                 for (int64_t np : nb_pages) {
@@ -2617,10 +2812,20 @@ void llama_noesis_halo_route_turn(
                     auto it = elig_page_to_blk.find(np);
                     if (it != elig_page_to_blk.end()) {
                         int32_t nb = it->second;
-                        if (ctx->block_state[nb] != LLAMA_NOESIS_STATE_REVOKED &&
-                            !(top_active && ctx->block_state[nb] == LLAMA_NOESIS_STATE_SUPERSEDED) &&
-                            sel_set.insert(nb).second) {
-                            selected.push_back(nb);
+                        if (sel_set.count(nb) || overlaps_selected(nb)) continue;
+                        if (ctx->block_state[nb] == LLAMA_NOESIS_STATE_REVOKED) continue;
+                        bool allow_nb = !(top_active && ctx->block_state[nb] == LLAMA_NOESIS_STATE_SUPERSEDED);
+                        if (!allow_nb && active_midclause &&
+                            ctx->block_orig_page[nb] == op1 + 1 && ctx->block_orig_page_end[nb] == op1 + 1) {
+                            const char * ntp = ctx->blk_text_ptr(nb);
+                            if (ntp && ntp[0] != '\0') {
+                                for (const auto & ci : extract_identifiers(std::string(ntp), true)) {
+                                    if (ci.spec >= 1.40f && !best_codes.count(ci.norm)) { allow_nb = true; break; }
+                                }
+                            }
+                        }
+                        if (allow_nb) {
+                            record_selected(nb);
                             remaining.erase(std::remove(remaining.begin(), remaining.end(), nb), remaining.end());
                         }
                     }
@@ -2634,10 +2839,10 @@ void llama_noesis_halo_route_turn(
                     auto it_h = elig_page_to_blk.find(ctx->ep_hdr_p[pep]);
                     if (it_h != elig_page_to_blk.end()) {
                         int32_t hb = it_h->second;
-                        if (ctx->block_state[hb] != LLAMA_NOESIS_STATE_REVOKED &&
-                            !(top_active && ctx->block_state[hb] == LLAMA_NOESIS_STATE_SUPERSEDED) &&
-                            sel_set.insert(hb).second) {
-                            selected.push_back(hb);
+                        if (!sel_set.count(hb) && !overlaps_selected(hb) &&
+                            ctx->block_state[hb] != LLAMA_NOESIS_STATE_REVOKED &&
+                            !(top_active && ctx->block_state[hb] == LLAMA_NOESIS_STATE_SUPERSEDED)) {
+                            record_selected(hb);
                             remaining.erase(std::remove(remaining.begin(), remaining.end(), hb), remaining.end());
                         }
                     }
@@ -2751,7 +2956,7 @@ int32_t llama_noesis_halo_gather_blocks_kv(
         // Span-aware far-field RoPE rephasing when beyond threshold
         if (ctx->cfg.rephase_recall_beyond > 0 && !ctx->inv_freq.empty() && (t0 - refs[i].pos) > ctx->cfg.rephase_recall_beyond) {
             int64_t target_virt = std::max<int64_t>(ctx->cfg.sink_size, t0 - ctx->cfg.window_size - (n_out - i));
-            rotate_key_fp32(kd, Dh, ctx->rotary_dim, ctx->inv_freq.data(), static_cast<float>(target_virt - refs[i].pos));
+            rotate_key_fp32(kd, Dh, ctx->rotary_dim, ctx->inv_freq.data(), static_cast<float>(target_virt - refs[i].pos), ctx->cfg.rope_interleaved);
         }
     }
     return n_out;
