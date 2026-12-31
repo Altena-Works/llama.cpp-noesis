@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Altena Works
 // test-noesis-halo.cpp — Native C++17 Verification Suite for Noesis-Halo v2 Strict Total-O(1)
 // Verifies:

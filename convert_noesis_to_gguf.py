@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Altena Works
 """
 Convert a Noesis v1 checkpoint (HF repo dir OR direct .safetensors file, e.g. kasumi-1-137M)

@@ -1,6 +1,6 @@
 > **Altena Works Fork — `llama.cpp-noesis`**  
 > Native C++17 / `ggml` inference fork of `llama.cpp` with **Noesis-Halo v2 (Strict Total-O(1) KV-Cache up to 500M+ tokens, FP64 RoPE, GPU KV Epoch Rebase — Default ON)** and **Noesis v1 (`llama-noesis-cli`, Zero-KV)**.  
-> See **[`README_NOESIS.md`](README_NOESIS.md)** for full build/runtime documentation, flags (`--noesis-halo` / `--no-noesis-halo` / `--ctx-checkpoints 0`), and [`LICENSE`](LICENSE) (**`MITNC-1.0`** for Altena Works additions & derivative repository; upstream `llama.cpp` files remain MIT under [`LICENSE-MIT-UPSTREAM`](LICENSE-MIT-UPSTREAM)).  
+> See **[`README_NOESIS.md`](README_NOESIS.md)** for full build/runtime documentation, flags (`--noesis-halo` / `--no-noesis-halo` / `--ctx-checkpoints 0`), and [`LICENSE`](LICENSE) (**`MIT`** for Altena Works additions & derivative repository; upstream `llama.cpp` files remain MIT under [`LICENSE-MIT-UPSTREAM`](LICENSE-MIT-UPSTREAM)).  
 > Related: [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) · [`Altena-Works/Noesis`](https://github.com/Altena-Works/Noesis) · [`4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF`](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-INT4-noesis-halo-v2-GGUF)
 
 ---

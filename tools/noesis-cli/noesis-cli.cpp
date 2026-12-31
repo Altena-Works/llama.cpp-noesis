@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Altena Works
 // llama-noesis-cli — Native C++ / ggml (+ optional CUDA/cuBLAS) GGUF Inference Engine
 // Official Noesis v1 (kasumi-1-137M / Mikage-1-3B):

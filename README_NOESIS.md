@@ -4,7 +4,7 @@
   <img alt="C++17 ggml" src="https://img.shields.io/badge/C%2B%2B17-ggml-35505B?style=for-the-badge&labelColor=182D36&logo=cplusplus&logoColor=white">
   <img alt="Noesis v1 Zero-KV" src="https://img.shields.io/badge/Noesis_v1-Zero--KV-35505B?style=for-the-badge&labelColor=182D36">
   <img alt="Noesis-Halo v2 Strict O(1)" src="https://img.shields.io/badge/Noesis--Halo_v2-Strict_O(1)-35505B?style=for-the-badge&labelColor=182D36">
-  <a href="LICENSE"><img alt="License MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-35505B?style=for-the-badge&labelColor=182D36"></a>
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/License-MIT-35505B?style=for-the-badge&labelColor=182D36"></a>
   <a href="https://github.com/Altena-Works/Noesis-Halo"><img alt="Noesis-Halo Framework" src="https://img.shields.io/badge/Framework-Noesis--Halo-35505B?style=for-the-badge&labelColor=182D36&logo=github&logoColor=white"></a>
 </p>
 
@@ -92,8 +92,8 @@ ctest --test-dir build -C Release -R test-noesis-halo --output-on-failure
 
 ## License
 
-**MIT + NO CLAUDE License (`MITNC-1.0`)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.0` (source-available, not OSI Open Source).
+**MIT License (`MIT`)** — `SPDX-License-Identifier: MIT`.
 
-- **Altena Works Additions & Derivative Repository ([`LICENSE`](LICENSE))**: Copyright (c) 2026 Altena Works. All Noesis v1 (`llama-noesis-cli`, `convert_noesis_to_gguf.py`) and Noesis-Halo v2 (`include/llama-noesis-halo.h`, `src/llama-noesis-halo.cpp`, `tests/test-noesis-halo.cpp`) additions, modifications, documentation, and this derivative repository as a whole are licensed under `MITNC-1.0`.
+- **Altena Works Additions & Derivative Repository ([`LICENSE`](LICENSE))**: Copyright (c) 2026-2027 Altena Works. All Noesis v1 (`llama-noesis-cli`, `convert_noesis_to_gguf.py`) and Noesis-Halo v2 (`include/llama-noesis-halo.h`, `src/llama-noesis-halo.cpp`, `tests/test-noesis-halo.cpp`) additions, modifications, documentation, and this derivative repository as a whole are licensed under the MIT License.
 - **Upstream `llama.cpp` Attribution ([`LICENSE-MIT-UPSTREAM`](LICENSE-MIT-UPSTREAM) & [`NOTICE`](NOTICE))**: Unmodified upstream `ggml-org/llama.cpp` source files retain their original MIT License (`Copyright (c) 2023-2026 The ggml authors`) and third-party notices.
 - See [`Altena-Works/Noesis-Halo`](https://github.com/Altena-Works/Noesis-Halo) for the Python retrofit framework, formal specifications, and documentation.
